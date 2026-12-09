@@ -1,25 +1,20 @@
 //! Bose-Nelson sorting network.
-use rostl_primitives::{
-  indexable::Indexable,
-  traits::{Cmov, CswapIndex},
-};
+use rostl_primitives::traits::{Cmov, CswapIndex};
 
 use crate::CSWAP;
 
-/// Bose-Nelson network to merge two sorted arrays.
+/// Bose-Nelson network to merge two sorted slices.
 /// # Arguments
-/// * `arr` - A mutable reference to an array that implements the `Indexable` trait.
+/// * `arr` - A mutable slice containing the subarrays.
 /// * `start1` - The starting index of the first subarray.
 /// * `size1` - The size of the first subarray.
 /// * `start2` - The starting index of the second subarray.
 /// * `size2` - The size of the second subarray.
 /// # Type Parameters
-/// * `T` - The type of the elements in the array. Must implement `Ord`, `Cmov`, and `Copy`.
-/// * `C` - The type of the container. Must implement `Indexable<T>`.
-pub fn bn_merge<T, C>(arr: &mut C, start1: usize, size1: usize, start2: usize, size2: usize)
+/// * `T` - The type of the elements in the slice. Must implement `Ord`, `Cmov`, and `Copy`.
+pub fn bn_merge<T>(arr: &mut [T], start1: usize, size1: usize, start2: usize, size2: usize)
 where
   T: Ord + Cmov + Copy,
-  C: Indexable<T>,
 {
   debug_assert!(start1 + size1 <= start2);
   debug_assert!(start2 + size2 <= arr.len());
@@ -40,18 +35,16 @@ where
   }
 }
 
-/// Recursively sorts the array using the Bose-Nelson sorting network.
+/// Recursively sorts the slice using the Bose-Nelson sorting network.
 /// # Arguments
-/// * `arr` - A mutable reference to an array that implements the `Indexable` trait.
+/// * `arr` - A mutable slice to be sorted.
 /// * `start` - The starting index of the section to sort.
 /// * `size` - The size of the section to sort.
 /// # Type Parameters
-/// * `T` - The type of the elements in the array. Must implement `Ord`, `Cmov`, and `Copy`.
-/// * `C` - The type of the container. Must implement `Indexable<T>`.
-pub fn bn_sort<T, C>(arr: &mut C, start: usize, size: usize)
+/// * `T` - The type of the elements in the slice. Must implement `Ord`, `Cmov`, and `Copy`.
+pub fn bn_sort<T>(arr: &mut [T], start: usize, size: usize)
 where
   T: Ord + Cmov + Copy,
-  C: Indexable<T>,
 {
   if size <= 1 {
     return;
@@ -63,22 +56,20 @@ where
   bn_merge(arr, start, s2, start + s2, size - s2);
 }
 
-/// Sorts the given array using the bose-nelson sorting network.
+/// Sorts the given slice using the bose-nelson sorting network.
 /// # Arguments
-/// * `arr` - A mutable reference to an array that implements the `Indexable` trait.
+/// * `arr` - A mutable slice to be sorted.
 /// # Oblivious
 /// * Data-independent memory access pattern
 /// * Leaks: `arr.len()`
-/// * `T` - The type of the elements in the array. Must implement `Ord`, `Cmov`, and `Copy`.
-/// * `C` - The type of the container. Must implement `Indexable<T>`.
+/// * `T` - The type of the elements in the slice. Must implement `Ord`, `Cmov`, and `Copy`.
 ///
 #[deprecated(note = "please use `bitonic_sort` instead, this is slower")]
-pub fn bose_nelson_sort<T, C>(arr: &mut C)
+pub fn bose_nelson_sort<T>(arr: &mut [T])
 where
   T: Ord + Cmov + Copy,
-  C: Indexable<T>,
 {
-  bn_sort::<T, C>(arr, 0, arr.len());
+  bn_sort(arr, 0, arr.len());
 }
 
 #[cfg(test)]

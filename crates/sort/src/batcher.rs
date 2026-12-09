@@ -1,29 +1,24 @@
 //! Batcher Odd Even Merge Sorter
-use rostl_primitives::{
-  indexable::Indexable,
-  traits::{Cmov, CswapIndex},
-};
+use rostl_primitives::traits::{Cmov, CswapIndex};
 use std::cmp::min;
 
 use crate::CSWAP;
 
-/// Sorts the given array using the batcher odd even merge sort algorithm.
+/// Sorts the given slice using the batcher odd even merge sort algorithm.
 /// # Arguments
-/// * `arr` - A mutable reference to an array that implements the `Indexable` trait.
+/// * `arr` - A mutable slice to be sorted.
 /// # Oblivious
 /// * Data-independent memory access pattern
 /// * Leaks: `arr.len()`
 /// # Type Parameters
-/// * `T` - The type of the elements in the array. Must implement `Ord`, `Cmov`, and `Copy`.
-/// * `C` - The type of the container. Must implement `Indexable<T>`.
+/// * `T` - The type of the elements in the slice. Must implement `Ord`, `Cmov`, and `Copy`.
 ///
 /// Uses the implementation from <https://ieeexplore.ieee.org/document/8478515>
 // UNDONE(git-21): I didn't have the time to read the paper and analyze if the transformations are ok
 #[deprecated(note = "I'm not sure if this paper is correct. Don't use this function")]
-fn _batcher_sort_untrusted_but_faster<T, C>(arr: &mut C)
+fn _batcher_sort_untrusted_but_faster<T>(arr: &mut [T])
 where
   T: Ord + Cmov + Copy,
-  C: Indexable<T>,
 {
   // UNDONE(git-21): Optimize this code
   let n = arr.len();
@@ -48,21 +43,19 @@ where
   }
 }
 
-/// Sorts the given array using the batcher odd even merge sort algorithm.
+/// Sorts the given slice using the batcher odd even merge sort algorithm.
 /// # Arguments
-/// * `arr` - A mutable reference to an array that implements the `Indexable` trait.
+/// * `arr` - A mutable slice to be sorted.
 /// # Oblivious
 /// * Data-independent memory access pattern
 /// * Leaks: `arr.len()`
-/// * `T` - The type of the elements in the array. Must implement `Ord`, `Cmov`, and `Copy`.
-/// * `C` - The type of the container. Must implement `Indexable<T>`.
+/// * `T` - The type of the elements in the slice. Must implement `Ord`, `Cmov`, and `Copy`.
 ///
 /// Uses the original paper implementation.
 #[deprecated(note = "please use `bitonic_sort` instead, this is slower")]
-pub fn batcher_sort_paper<T, C>(arr: &mut C)
+pub fn batcher_sort_paper<T>(arr: &mut [T])
 where
   T: Ord + Cmov + Copy,
-  C: Indexable<T>,
 {
   let n = arr.len();
   let mut p = 1;
@@ -84,20 +77,18 @@ where
   }
 }
 
-/// Sorts the given array using the batcher odd even merge sort algorithm.
+/// Sorts the given slice using the batcher odd even merge sort algorithm.
 /// # Arguments
-/// * `arr` - A mutable reference to an array that implements the `Indexable` trait.
+/// * `arr` - A mutable slice to be sorted.
 /// # Oblivious
 /// * Data-independent memory access pattern
 /// * Leaks: `arr.len()`
 /// # Type Parameters
-/// * `T` - The type of the elements in the array. Must implement `Ord`, `Cmov`, and `Copy`.
-/// * `C` - The type of the container. Must implement `Indexable<T>`.
+/// * `T` - The type of the elements in the slice. Must implement `Ord`, `Cmov`, and `Copy`.
 #[deprecated(note = "please use `bitonic_sort` instead, this is slower")]
-pub fn batcher_sort<T, C>(arr: &mut C)
+pub fn batcher_sort<T>(arr: &mut [T])
 where
   T: Ord + Cmov + Copy,
-  C: Indexable<T>,
 {
   #[allow(deprecated)]
   batcher_sort_paper(arr)

@@ -1,5 +1,4 @@
 //! Traits for conditional move and swap operations.
-use crate::indexable::Indexable;
 use assume::assume;
 
 #[allow(missing_docs)]
@@ -36,7 +35,7 @@ pub fn cswap<T: Cmov + Copy>(first: &mut T, second: &mut T, choice: bool) {
   second.cmov(&tmp, choice);
 }
 
-/// Adds cswap for Indexables of cswap-able types.
+/// Adds cswap for slices of cswap-able types.
 pub trait CswapIndex<T> {
   /// Conditionally swap the elements at `i` and `j` based on `choice`.
   /// @Oblivious
@@ -47,13 +46,12 @@ pub trait CswapIndex<T> {
   fn cswap(&mut self, i: usize, j: usize, choice: bool);
 }
 
-impl<T, C> CswapIndex<T> for C
+impl<T> CswapIndex<T> for [T]
 where
-  C: Indexable<T> + ?Sized,
   T: Cmov + Copy,
 {
+  #[inline]
   fn cswap(&mut self, i: usize, j: usize, choice: bool) {
-    assert!(i != j);
     assume!(unsafe: i < self.len());
     assume!(unsafe: j < self.len());
     assume!(unsafe: i != j);

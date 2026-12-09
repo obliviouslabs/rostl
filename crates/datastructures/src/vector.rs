@@ -5,7 +5,7 @@ use std::fmt::Debug;
 
 use crate::array::DynamicArray;
 use bytemuck::Pod;
-use rostl_primitives::{indexable::Length, traits::Cmov};
+use rostl_primitives::traits::Cmov;
 
 /// Implements a variable length vector.
 /// Leaks the length rounded to the next power of two.
@@ -66,13 +66,12 @@ where
   }
 
   /// Returns the current capacity of the vector: `len() <= capacity()`
-  pub fn capacity(&self) -> usize {
+  pub const fn capacity(&self) -> usize {
     self.data.len()
   }
-}
 
-impl<T: Cmov + Pod> Length for EagerVector<T> {
-  fn len(&self) -> usize {
+  /// Returns the number of elements in the vector.
+  pub const fn len(&self) -> usize {
     self.n
   }
 }

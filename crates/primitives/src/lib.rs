@@ -4,8 +4,6 @@ pub mod asm;
 
 pub mod traits;
 
-pub mod indexable;
-
 pub mod ooption;
 
 pub mod sharded_utils;

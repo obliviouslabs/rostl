@@ -8,8 +8,8 @@ use rostl_oram::{
   prelude::{PositionType, DUMMY_POS},
 };
 use rostl_primitives::{
-  cmov_body, cxchg_body, impl_cmov_for_generic_pod, indexable::Length, traits::_Cmovbase,
-  traits::Cmov,
+  cmov_body, cxchg_body, impl_cmov_for_generic_pod,
+  traits::{_Cmovbase, Cmov},
 };
 
 #[repr(align(8))]
@@ -92,11 +92,12 @@ where
   }
 }
 
-impl<T> Length for Stack<T>
+impl<T> Stack<T>
 where
   T: Cmov + Pod,
 {
-  fn len(&self) -> usize {
+  /// Returns the number of elements currently on the stack.
+  pub const fn len(&self) -> usize {
     self.size
   }
 }

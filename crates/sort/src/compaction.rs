@@ -4,11 +4,10 @@
 use crate::utils::par_depth;
 use assume::assume;
 use rostl_primitives::{
-  sharded_utils::{ParRunner, ShardBuf},
-  traits::{Cmov, CswapIndex},
+  sharded_utils::{ParRunner, ShardBuf, MAX_SHARDS},
+  traits::{cswap, Cmov, CswapIndex},
   utils::get_smaller_or_equal_power_of_two,
 };
-// use rostl_primitives::indexable::{Indexable, Length};
 
 /// Computes the prefix sum of valid elements in arr.
 /// # Behavior
@@ -79,6 +78,13 @@ where
   ret
 }
 
+#[inline]
+fn butterfly_swap<T: Cmov + Copy>(lo: &mut [T], hi: &mut [T], s: bool, zright: usize) {
+  for (i, (l, r)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
+    cswap(l, r, s ^ (i >= zright));
+  }
+}
+
 /// Compacts arr, as marked by the prefixsum payload, to an offset z.
 /// # Requires
 /// * `arr.len()` is a power of two.
@@ -89,9 +95,9 @@ fn compact_payload_offset<T>(arr: &mut [T], payload: &[usize], z: usize)
 where
   T: Cmov + Copy,
 {
-  assume!(unsafe: arr.len()+1 == payload.len());
+  assume!(unsafe: arr.len() + 1 == payload.len());
   let n = arr.len();
-  let half_n = n / 2;
+  let half_n = n >> 1;
   let m = payload[half_n] - payload[0];
   if n == 2 {
     let should_swap = ((!m) & (payload[2] - payload[1])) != z;
@@ -100,21 +106,12 @@ where
   }
   let zleft = z % half_n;
   let zright = (z + m) % half_n;
-  compact_payload_offset(&mut arr[..half_n], &payload[..half_n + 1], zleft);
-  compact_payload_offset(&mut arr[half_n..], &payload[half_n..], zright);
+  let (lo, hi) = arr.split_at_mut(half_n);
+  compact_payload_offset(lo, &payload[..half_n + 1], zleft);
+  compact_payload_offset(hi, &payload[half_n..], zright);
 
-  let s_a = zleft + m >= half_n;
-  let s_b = z >= half_n;
-  let s = s_a ^ s_b;
-
-  for i in 0..half_n {
-    let left = i;
-    let right = i + half_n;
-    let cond = s ^ (i >= zright);
-    assume!(unsafe: left < arr.len());
-    assume!(unsafe: right < arr.len());
-    arr.cswap(left, right, cond);
-  }
+  let s = (zleft + m >= half_n) ^ (z >= half_n);
+  butterfly_swap(lo, hi, s, zright);
 }
 
 /// Stably compacts an array `arr` of length n using oblivious compaction.
@@ -147,15 +144,13 @@ where
   }
 
   let m = payload[n2] - payload[0];
-  compact_payload(arr[..n2].as_mut(), &payload[..n2 + 1]);
-  compact_payload_offset(arr[n2..].as_mut(), &payload[n2..], (n1 - n2 + m) % n1);
+  let (lo_n2, hi_n1) = arr.split_at_mut(n2);
+  compact_payload(lo_n2, &payload[..n2 + 1]);
+  compact_payload_offset(hi_n1, &payload[n2..], (n1 - n2 + m) % n1);
 
-  for i in 0..n2 {
-    let left = i;
-    let right = i + n1;
-    assume!(unsafe: left < arr.len());
-    assume!(unsafe: right < arr.len());
-    arr.cswap(left, right, i >= m);
+  let (lo, hi) = arr.split_at_mut(n1);
+  for (i, (l, r)) in lo[..n2].iter_mut().zip(hi.iter_mut()).enumerate() {
+    cswap(l, r, i >= m);
   }
 }
 
@@ -185,9 +180,9 @@ fn distribute_payload_offset<T>(arr: &mut [T], payload: &[usize], z: usize)
 where
   T: Cmov + Copy,
 {
-  assume!(unsafe: arr.len()+1 == payload.len());
+  assume!(unsafe: arr.len() + 1 == payload.len());
   let n = arr.len();
-  let half_n = n / 2;
+  let half_n = n >> 1;
   let m = payload[half_n] - payload[0];
   if n == 2 {
     let should_swap = ((!m) & (payload[2] - payload[1])) != z;
@@ -196,20 +191,12 @@ where
   }
   let zleft = z % half_n;
   let zright = (z + m) % half_n;
-  let s_a = zleft + m >= half_n;
-  let s_b = z >= half_n;
-  let s = s_a ^ s_b;
+  let s = (zleft + m >= half_n) ^ (z >= half_n);
 
-  for i in 0..half_n {
-    let left = i;
-    let right = i + half_n;
-    let cond = s ^ (i >= zright);
-    assume!(unsafe: left < arr.len());
-    assume!(unsafe: right < arr.len());
-    arr.cswap(left, right, cond);
-  }
-  distribute_payload_offset(&mut arr[..half_n], &payload[..half_n + 1], zleft);
-  distribute_payload_offset(&mut arr[half_n..], &payload[half_n..], zright);
+  let (lo, hi) = arr.split_at_mut(half_n);
+  butterfly_swap(lo, hi, s, zright);
+  distribute_payload_offset(lo, &payload[..half_n + 1], zleft);
+  distribute_payload_offset(hi, &payload[half_n..], zright);
 }
 
 /// Distributes the elements of arr according to the prefix sum payload (reverse of compaction for the same payload).
@@ -234,33 +221,37 @@ where
   }
 
   let m = payload[n2] - payload[0];
-
-  for i in 0..n2 {
-    let left = i;
-    let right = i + n1;
-    assume!(unsafe: left < arr.len());
-    assume!(unsafe: right < arr.len());
-    arr.cswap(left, right, i >= m);
+  let (lo, hi) = arr.split_at_mut(n1);
+  for (i, (l, r)) in lo[..n2].iter_mut().zip(hi.iter_mut()).enumerate() {
+    cswap(l, r, i >= m);
   }
 
-  distribute_payload(arr[..n2].as_mut(), &payload[..n2 + 1]);
-  distribute_payload_offset(arr[n2..].as_mut(), &payload[n2..], (n1 - n2 + m) % n1);
+  let (lo_n2, hi_n1) = arr.split_at_mut(n2);
+  distribute_payload(lo_n2, &payload[..n2 + 1]);
+  distribute_payload_offset(hi_n1, &payload[n2..], (n1 - n2 + m) % n1);
 }
 
-fn compute_level_zs(n: usize, payload: &[usize], z: usize, depth: usize) -> Vec<Vec<usize>> {
-  let mut zs = Vec::with_capacity(depth + 1);
-  zs.push(vec![z]);
+// Level `d` (`0..=depth`) sits at offset `(1 << d) - 1` of length `1 << d`.
+fn compute_level_zs(
+  n: usize,
+  payload: &[usize],
+  z: usize,
+  depth: usize,
+) -> [usize; 2 * MAX_SHARDS] {
+  let mut zs = [0usize; 2 * MAX_SHARDS];
+  zs[0] = z;
   for d in 0..depth {
     let block_len = n >> d;
     let half = block_len >> 1;
-    let mut next = Vec::with_capacity(1 << (d + 1));
-    for (b, &z_cur) in zs[d].iter().enumerate() {
+    let cur_off = (1 << d) - 1;
+    let nxt_off = (1 << (d + 1)) - 1;
+    for b in 0..(1 << d) {
+      let z_cur = zs[cur_off + b];
       let start = b * block_len;
       let m = payload[start + half] - payload[start];
-      next.push(z_cur % half);
-      next.push((z_cur + m) % half);
+      zs[nxt_off + 2 * b] = z_cur % half;
+      zs[nxt_off + 2 * b + 1] = (z_cur + m) % half;
     }
-    zs.push(next);
   }
   zs
 }
@@ -269,23 +260,14 @@ fn butterfly_pass<T>(block: &mut [T], block_payload: &[usize], z: usize)
 where
   T: Cmov + Copy,
 {
-  let n = block.len();
-  let half_n = n / 2;
+  let half_n = block.len() >> 1;
   let m = block_payload[half_n] - block_payload[0];
   let zleft = z % half_n;
   let zright = (z + m) % half_n;
-  let s_a = zleft + m >= half_n;
-  let s_b = z >= half_n;
-  let s = s_a ^ s_b;
+  let s = (zleft + m >= half_n) ^ (z >= half_n);
 
-  for i in 0..half_n {
-    let left = i;
-    let right = i + half_n;
-    let cond = s ^ (i >= zright);
-    assume!(unsafe: left < block.len());
-    assume!(unsafe: right < block.len());
-    block.cswap(left, right, cond);
-  }
+  let (lo, hi) = block.split_at_mut(half_n);
+  butterfly_swap(lo, hi, s, zright);
 }
 
 fn compact_payload_offset_par<T, R>(arr: &mut [T], payload: &[usize], z: usize, runner: &mut R)
@@ -302,23 +284,25 @@ where
 
   let zs = compute_level_zs(n, payload, z, depth);
   let leaf_len = n >> depth;
+  let leaf_off = (1 << depth) - 1;
   let leaves = ShardBuf::new(arr, 1 << depth);
   runner.par_for(leaves.num_shards(), |b| {
     let block = leaves.shard_mut(b);
     let start = b * leaf_len;
-    compact_payload_offset(block, &payload[start..=start + leaf_len], zs[depth][b]);
+    compact_payload_offset(block, &payload[start..=start + leaf_len], zs[leaf_off + b]);
   });
 
-  for (d, level_zs) in zs.iter().enumerate().take(depth).rev() {
+  for d in (0..depth).rev() {
     if d == 0 {
-      butterfly_pass(arr, &payload[..=n], level_zs[0]);
+      butterfly_pass(arr, &payload[..=n], zs[0]);
     } else {
       let block_len = n >> d;
+      let off = (1 << d) - 1;
       let blocks = ShardBuf::new(arr, 1 << d);
       runner.par_for(blocks.num_shards(), |b| {
         let block = blocks.shard_mut(b);
         let start = b * block_len;
-        butterfly_pass(block, &payload[start..=start + block_len], level_zs[b]);
+        butterfly_pass(block, &payload[start..=start + block_len], zs[off + b]);
       });
     }
   }
@@ -337,26 +321,28 @@ where
   }
 
   let zs = compute_level_zs(n, payload, z, depth);
-  for (d, level_zs) in zs.iter().enumerate().take(depth) {
+  for d in 0..depth {
     if d == 0 {
-      butterfly_pass(arr, &payload[..=n], level_zs[0]);
+      butterfly_pass(arr, &payload[..=n], zs[0]);
     } else {
       let block_len = n >> d;
+      let off = (1 << d) - 1;
       let blocks = ShardBuf::new(arr, 1 << d);
       runner.par_for(blocks.num_shards(), |b| {
         let block = blocks.shard_mut(b);
         let start = b * block_len;
-        butterfly_pass(block, &payload[start..=start + block_len], level_zs[b]);
+        butterfly_pass(block, &payload[start..=start + block_len], zs[off + b]);
       });
     }
   }
 
   let leaf_len = n >> depth;
+  let leaf_off = (1 << depth) - 1;
   let leaves = ShardBuf::new(arr, 1 << depth);
   runner.par_for(leaves.num_shards(), |b| {
     let block = leaves.shard_mut(b);
     let start = b * leaf_len;
-    distribute_payload_offset(block, &payload[start..=start + leaf_len], zs[depth][b]);
+    distribute_payload_offset(block, &payload[start..=start + leaf_len], zs[leaf_off + b]);
   });
 }
 
@@ -381,15 +367,13 @@ where
   }
 
   let m = payload[n2] - payload[0];
-  compact_payload_par(&mut arr[..n2], &payload[..n2 + 1], runner);
-  compact_payload_offset_par(&mut arr[n2..], &payload[n2..], (n1 - n2 + m) % n1, runner);
+  let (lo_n2, hi_n1) = arr.split_at_mut(n2);
+  compact_payload_par(lo_n2, &payload[..n2 + 1], runner);
+  compact_payload_offset_par(hi_n1, &payload[n2..], (n1 - n2 + m) % n1, runner);
 
-  for i in 0..n2 {
-    let left = i;
-    let right = i + n1;
-    assume!(unsafe: left < arr.len());
-    assume!(unsafe: right < arr.len());
-    arr.cswap(left, right, i >= m);
+  let (lo, hi) = arr.split_at_mut(n1);
+  for (i, (l, r)) in lo[..n2].iter_mut().zip(hi.iter_mut()).enumerate() {
+    cswap(l, r, i >= m);
   }
 }
 
@@ -414,17 +398,14 @@ where
   }
 
   let m = payload[n2] - payload[0];
-
-  for i in 0..n2 {
-    let left = i;
-    let right = i + n1;
-    assume!(unsafe: left < arr.len());
-    assume!(unsafe: right < arr.len());
-    arr.cswap(left, right, i >= m);
+  let (lo, hi) = arr.split_at_mut(n1);
+  for (i, (l, r)) in lo[..n2].iter_mut().zip(hi.iter_mut()).enumerate() {
+    cswap(l, r, i >= m);
   }
 
-  distribute_payload_par(&mut arr[..n2], &payload[..n2 + 1], runner);
-  distribute_payload_offset_par(&mut arr[n2..], &payload[n2..], (n1 - n2 + m) % n1, runner);
+  let (lo_n2, hi_n1) = arr.split_at_mut(n2);
+  distribute_payload_par(lo_n2, &payload[..n2 + 1], runner);
+  distribute_payload_offset_par(hi_n1, &payload[n2..], (n1 - n2 + m) % n1, runner);
 }
 
 #[cfg(test)]

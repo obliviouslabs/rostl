@@ -1,289 +1,230 @@
 //! Bitonic Sorter
-#![allow(unused_macros)]
-
-use rostl_primitives::indexable::Indexable;
-use rostl_primitives::traits::{Cmov, CswapIndex};
 
 use crate::utils::par_depth;
 use assume::assume;
 use rostl_primitives::{
   sharded_utils::{ParRunner, ShardBuf},
+  traits::{cswap, Cmov, CswapIndex},
   utils::get_strictly_bigger_power_of_two,
 };
 
-macro_rules! __bitonic_merge_pow2_body
-{
-  (
-    $arr:ident, $start:ident, $size:ident,
-    $swap_function: ident
-  ) => {{
-    assume!(unsafe: $size > 1);
-    assume!(unsafe: $start + $size <= $arr.len());
-    assume!(unsafe: $size.is_power_of_two());
-
-    let l2 = $size.trailing_zeros();
-    for sz in 0..l2 {
-      let blocks = 1 << sz;
-      let s2 = $size >> (sz + 1);
-      for j in 0..blocks {
-        for i in 0..s2 {
-          let left = $start + 2 * j * s2 + i;
-          let right = left + s2;
-          assume!(unsafe: left < $arr.len());
-          assume!(unsafe: right < $arr.len());
-          let cond = $arr[left] <= $arr[right];
-          if UP {
-            $swap_function!(left, right, !cond);
-          } else {
-            $swap_function!(left, right, cond);
-          }
-        }
-      }
-    }
-  }};
-}
-
-macro_rules! __bitonic_merge_body
-{
-  (
-    $arr:ident, $start:ident, $size:ident,
-    $swap_function: ident,
-    $merge_pow2_call: ident,
-    $merge_call: ident
-  ) => {{
-    assume!(unsafe: $size > 1);
-    assume!(unsafe: $start + $size <= $arr.len());
-
-    let p2 = get_strictly_bigger_power_of_two($size - 1);
-    let s2: usize = p2 / 2;
-
-    for i in 0..($size - s2) {
-      let left = $start + i;
-      let right = left + s2;
-      assume!(unsafe: left < $arr.len());
-      assume!(unsafe: right < $arr.len());
-      let cond = $arr[left] <= $arr[right];
-      if UP {
-        $swap_function!(left, right, !cond);
-      } else {
-        $swap_function!(left, right, cond);
-      }
-    }
-
-    if s2 > 1 {
-      merge_pow2_call!($start, s2);
-    }
-
-    if $size - s2 > 1 {
-      merge_call!($start + s2, $size - s2);
-    }
-  }};
-}
-
-macro_rules! __bitonic_sort_inner_body
-{
-  (
-    $arr:ident, $start:ident, $size:ident,
-    $sort_inner_call: ident,
-    $merge_call: ident
-  ) => {{
-    assume!(unsafe: $size > 1);
-    assume!(unsafe: $start + $size <= $arr.len());
-
-    let half_size = $size / 2;
-
-    if $size - half_size > 1 {
-      $sort_inner_call!($start + half_size, $size - half_size, UP, DOWN);
-      if half_size > 1 {
-        $sort_inner_call!($start, half_size, DOWN, UP);
-      }
-    }
-
-    $merge_call!($start, $size);
-  }};
-}
-
-#[rustfmt::skip]
-macro_rules! bitonic_expressions {
-  ($arr: ident) => {
-    macro_rules! swap_function {
-      ($left:ident, $right:ident, $cond:expr) => {
-        assume!(unsafe: $left < $arr.len());
-        assume!(unsafe: $right < $arr.len());
-        $arr.cswap($left, $right, $cond);
-      };
-    }
-    macro_rules! merge_pow2_call {
-      ($start:expr, $size:expr) => {{
-        bitonic_merge_pow2::<T, C, UP>($arr, $start, $size);
-      }};
-    }
-    macro_rules! merge_call {
-      ($start:expr, $size:expr) => {{
-        bitonic_merge::<T, C, UP>($arr, $start, $size);
-      }};
-    }
-    macro_rules! sort_inner_call {
-      ($start:expr, $size:expr, $UP:ident, $DOWN:ident) => {{
-        bitonic_sort_inner::<T, C, $UP, $DOWN>($arr, $start, $size);
-      }};
-    }
-  };
-}
-
-fn bitonic_merge<T, C, const UP: bool>(arr: &mut C, start: usize, size: usize)
-where
-  T: Ord + Cmov + Copy,
-  C: Indexable<T> + ?Sized,
-{
-  bitonic_expressions!(arr);
-  __bitonic_merge_body!(arr, start, size, swap_function, merge_pow2_call, merge_call);
-}
-
 #[inline(always)]
-fn bitonic_merge_pow2<T, C, const UP: bool>(arr: &mut C, start: usize, size: usize)
+fn bitonic_merge_pow2<T, const UP: bool>(arr: &mut [T])
 where
   T: Ord + Cmov + Copy,
-  C: Indexable<T> + ?Sized,
 {
-  bitonic_expressions!(arr);
-  __bitonic_merge_pow2_body!(arr, start, size, swap_function);
+  let n = arr.len();
+  assume!(unsafe: n > 1 && n.is_power_of_two());
+
+  let l2 = n.trailing_zeros();
+  for sz in 0..l2 {
+    let blocks = 1usize << sz;
+    let s2 = n >> (sz + 1);
+    for j in 0..blocks {
+      let base = 2 * j * s2;
+      for i in 0..s2 {
+        let left = base + i;
+        let right = left + s2;
+        assume!(unsafe: right < arr.len());
+        let cond = arr[left] <= arr[right];
+        arr.cswap(left, right, if UP { !cond } else { cond });
+      }
+    }
+  }
 }
 
-fn bitonic_sort_inner<T, C, const UP: bool, const DOWN: bool>(
-  arr: &mut C,
-  start: usize,
-  size: usize,
-) where
+fn bitonic_merge<T, const UP: bool>(arr: &mut [T])
+where
   T: Ord + Cmov + Copy,
-  C: Indexable<T> + ?Sized,
 {
-  bitonic_expressions!(arr);
-  __bitonic_sort_inner_body!(arr, start, size, sort_inner_call, merge_call);
+  let size = arr.len();
+  assume!(unsafe: size > 1);
+  if size == 2 {
+    let cond = arr[0] <= arr[1];
+    arr.cswap(0, 1, if UP { !cond } else { cond });
+    return;
+  }
+
+  let s2 = get_strictly_bigger_power_of_two(size - 1) >> 1;
+  let (lo, hi) = arr.split_at_mut(s2);
+  for (l, r) in lo[..hi.len()].iter_mut().zip(hi.iter_mut()) {
+    let cond = *l <= *r;
+    cswap(l, r, if UP { !cond } else { cond });
+  }
+
+  if s2 > 1 {
+    bitonic_merge_pow2::<T, UP>(lo);
+  }
+  if hi.len() > 1 {
+    bitonic_merge::<T, UP>(hi);
+  }
 }
 
-/// Sorts the given array using the bitonic sort algorithm.
+fn bitonic_sort_inner<T, const UP: bool>(arr: &mut [T])
+where
+  T: Ord + Cmov + Copy,
+{
+  let size = arr.len();
+  assume!(unsafe: size > 1);
+  if size == 2 {
+    let cond = arr[0] <= arr[1];
+    arr.cswap(0, 1, if UP { !cond } else { cond });
+    return;
+  }
+
+  let half = size >> 1;
+  let (lo, hi) = arr.split_at_mut(half);
+  if UP {
+    bitonic_sort_inner::<T, true>(hi);
+    if half > 1 {
+      bitonic_sort_inner::<T, false>(lo);
+    }
+  } else {
+    bitonic_sort_inner::<T, false>(hi);
+    if half > 1 {
+      bitonic_sort_inner::<T, true>(lo);
+    }
+  }
+  bitonic_merge::<T, UP>(arr);
+}
+
+/// Sorts the given slice using the bitonic sort algorithm.
 /// # Arguments
-/// * `arr` - A mutable reference to the array to be sorted.
+/// * `arr` - A mutable slice to be sorted.
 /// # Oblivious
 /// * Data-independent memory access pattern.
 /// * Leaks: `arr.len()`
 /// # Type Parameters
-/// * `T` - The type of the elements in the array. Must implement `Ord`, `Cmov`, and `Copy`.
-/// * `C` - The type of the container. Must be `Indexable<T>`.
-///
-pub fn bitonic_sort<T, C>(arr: &mut C)
+/// * `T` - The type of the elements in the slice. Must implement `Ord`, `Cmov`, and `Copy`.
+pub fn bitonic_sort<T>(arr: &mut [T])
 where
   T: Ord + Cmov + Copy,
-  C: Indexable<T> + ?Sized,
 {
   if arr.len() <= 1 {
     return;
   }
-  bitonic_sort_inner::<T, C, true, false>(arr, 0, arr.len());
-}
-
-#[rustfmt::skip]
-macro_rules! bitonic_payload_expressions {
-  ($arr: ident, $payload: ident) => {
-    macro_rules! swap_function {
-      ($left:ident, $right:ident, $cond:expr) => {
-        assume!(unsafe: $left < $arr.len());
-        assume!(unsafe: $right < $arr.len());
-        assume!(unsafe: $left < $payload.len());
-        assume!(unsafe: $right < $payload.len());
-        assume!(unsafe: $arr.len() == $payload.len());
-        $arr.cswap($left, $right, $cond);
-        $payload.cswap($left, $right, $cond);
-      };
-    }
-    macro_rules! merge_pow2_call {
-      ($start:expr, $size:expr) => {
-        bitonic_payload_merge_pow2::<T, C, P, UP>($arr, $payload, $start, $size);
-      };
-    }
-    macro_rules! merge_call {
-      ($start:expr, $size:expr) => {
-        bitonic_payload_merge::<T, C, P, UP>($arr, $payload, $start, $size);
-      };
-    }
-    macro_rules! sort_inner_call {
-      ($start:expr, $size:expr, $UP:ident, $DOWN:ident) => {
-        bitonic_payload_sort_inner::<T, C, P, $UP, $DOWN>($arr, $payload, $start, $size);
-      };
-    }
-  };
-}
-
-fn bitonic_payload_merge<T, C, P, const UP: bool>(
-  arr: &mut C,
-  payload: &mut [P],
-  start: usize,
-  size: usize,
-) where
-  T: Ord + Cmov + Copy,
-  P: Cmov + Copy,
-  C: Indexable<T> + ?Sized,
-{
-  bitonic_payload_expressions!(arr, payload);
-  __bitonic_merge_body!(arr, start, size, swap_function, merge_pow2_call, merge_call);
+  bitonic_sort_inner::<T, true>(arr);
 }
 
 #[inline(always)]
-fn bitonic_payload_merge_pow2<T, C, P, const UP: bool>(
-  arr: &mut C,
-  payload: &mut [P],
-  start: usize,
-  size: usize,
-) where
+fn bitonic_payload_merge_pow2<T, P, const UP: bool>(arr: &mut [T], payload: &mut [P])
+where
   T: Ord + Cmov + Copy,
   P: Cmov + Copy,
-  C: Indexable<T> + ?Sized,
 {
-  bitonic_payload_expressions!(arr, payload);
-  __bitonic_merge_pow2_body!(arr, start, size, swap_function);
+  let n = arr.len();
+  assume!(unsafe: n > 1 && n.is_power_of_two() && payload.len() == n);
+
+  let l2 = n.trailing_zeros();
+  for sz in 0..l2 {
+    let blocks = 1usize << sz;
+    let s2 = n >> (sz + 1);
+    for j in 0..blocks {
+      let base = 2 * j * s2;
+      for i in 0..s2 {
+        let left = base + i;
+        let right = left + s2;
+        assume!(unsafe: right < arr.len() && right < payload.len());
+        let cond = arr[left] <= arr[right];
+        let sw = if UP { !cond } else { cond };
+        arr.cswap(left, right, sw);
+        payload.cswap(left, right, sw);
+      }
+    }
+  }
 }
 
-fn bitonic_payload_sort_inner<T, C, P, const UP: bool, const DOWN: bool>(
-  arr: &mut C,
-  payload: &mut [P],
-  start: usize,
-  size: usize,
-) where
+fn bitonic_payload_merge<T, P, const UP: bool>(arr: &mut [T], payload: &mut [P])
+where
   T: Ord + Cmov + Copy,
   P: Cmov + Copy,
-  C: Indexable<T> + ?Sized,
 {
-  bitonic_payload_expressions!(arr, payload);
-  __bitonic_sort_inner_body!(arr, start, size, sort_inner_call, merge_call);
+  let size = arr.len();
+  assume!(unsafe: size > 1 && payload.len() == size);
+  if size == 2 {
+    let cond = arr[0] <= arr[1];
+    let sw = if UP { !cond } else { cond };
+    arr.cswap(0, 1, sw);
+    payload.cswap(0, 1, sw);
+    return;
+  }
+
+  let s2 = get_strictly_bigger_power_of_two(size - 1) >> 1;
+  let (lo, hi) = arr.split_at_mut(s2);
+  let (plo, phi) = payload.split_at_mut(s2);
+  for ((l, r), (pl, pr)) in lo[..hi.len()]
+    .iter_mut()
+    .zip(hi.iter_mut())
+    .zip(plo[..phi.len()].iter_mut().zip(phi.iter_mut()))
+  {
+    let cond = *l <= *r;
+    let sw = if UP { !cond } else { cond };
+    cswap(l, r, sw);
+    cswap(pl, pr, sw);
+  }
+
+  if s2 > 1 {
+    bitonic_payload_merge_pow2::<T, P, UP>(lo, plo);
+  }
+  if hi.len() > 1 {
+    bitonic_payload_merge::<T, P, UP>(hi, phi);
+  }
 }
 
-/// Sorts the given array using the bitonic sort algorithm.
+fn bitonic_payload_sort_inner<T, P, const UP: bool>(arr: &mut [T], payload: &mut [P])
+where
+  T: Ord + Cmov + Copy,
+  P: Cmov + Copy,
+{
+  let size = arr.len();
+  assume!(unsafe: size > 1 && payload.len() == size);
+  if size == 2 {
+    let cond = arr[0] <= arr[1];
+    let sw = if UP { !cond } else { cond };
+    arr.cswap(0, 1, sw);
+    payload.cswap(0, 1, sw);
+    return;
+  }
+
+  let half = size >> 1;
+  let (lo, hi) = arr.split_at_mut(half);
+  let (plo, phi) = payload.split_at_mut(half);
+  if UP {
+    bitonic_payload_sort_inner::<T, P, true>(hi, phi);
+    if half > 1 {
+      bitonic_payload_sort_inner::<T, P, false>(lo, plo);
+    }
+  } else {
+    bitonic_payload_sort_inner::<T, P, false>(hi, phi);
+    if half > 1 {
+      bitonic_payload_sort_inner::<T, P, true>(lo, plo);
+    }
+  }
+  bitonic_payload_merge::<T, P, UP>(arr, payload);
+}
+
+/// Sorts `arr` alongside `payload` using the bitonic sort algorithm.
 /// # Arguments
-/// * `arr` - A mutable reference to the array to be sorted.
-/// * `payload` - A mutable reference to the payload array to be rearranged alongside the main array.
+/// * `arr` - A mutable slice to be sorted.
+/// * `payload` - A mutable payload slice rearranged alongside `arr`.
 /// # Requires
 /// * `arr.len() == payload.len()`
 /// # Oblivious
 /// * Data-independent memory access pattern.
 /// * Leaks: `arr.len()`
 /// # Type Parameters
-/// * `T` - The type of the elements in the array. Must implement `Ord`, `Cmov`, and `Copy`.
-/// * `C` - The type of the container. Must be `Indexable<T>`.
-/// * `P` - The type of the payload container. Must be `Indexable<T>`.
-///
-pub fn bitonic_payload_sort<T, C, P>(arr: &mut C, payload: &mut [P])
+/// * `T` - The type of the elements in `arr`. Must implement `Ord`, `Cmov`, and `Copy`.
+/// * `P` - The type of the elements in `payload`. Must implement `Cmov` and `Copy`.
+pub fn bitonic_payload_sort<T, P>(arr: &mut [T], payload: &mut [P])
 where
   T: Ord + Cmov + Copy,
   P: Cmov + Copy,
-  C: Indexable<T> + ?Sized,
 {
   if arr.len() <= 1 {
     return;
   }
   assert!(arr.len() == payload.len());
-  assume!(unsafe: arr.len() == payload.len());
-  bitonic_payload_sort_inner::<T, C, P, true, false>(arr, payload, 0, arr.len());
+  bitonic_payload_sort_inner::<T, P, true>(arr, payload);
 }
 
 #[inline]
@@ -309,9 +250,9 @@ where
     let slice = leaves.shard_mut(i);
     if slice.len() > 1 {
       if bitonic_leaf_ascending(depth, i) {
-        bitonic_sort_inner::<T, [T], true, false>(slice, 0, slice.len());
+        bitonic_sort_inner::<T, true>(slice);
       } else {
-        bitonic_sort_inner::<T, [T], false, true>(slice, 0, slice.len());
+        bitonic_sort_inner::<T, false>(slice);
       }
     }
   });
@@ -322,14 +263,14 @@ where
       let slice = nodes.shard_mut(i);
       if slice.len() > 1 {
         if bitonic_leaf_ascending(d, i) {
-          bitonic_merge::<T, [T], true>(slice, 0, slice.len());
+          bitonic_merge::<T, true>(slice);
         } else {
-          bitonic_merge::<T, [T], false>(slice, 0, slice.len());
+          bitonic_merge::<T, false>(slice);
         }
       }
     });
   }
-  bitonic_merge::<T, [T], true>(arr, 0, arr.len());
+  bitonic_merge::<T, true>(arr);
 }
 
 /// Sorts `arr` alongside `payload` in parallel at the top recursion levels using `runner`.
@@ -354,9 +295,9 @@ where
     let pay = pay_leaves.shard_mut(i);
     if slice.len() > 1 {
       if bitonic_leaf_ascending(depth, i) {
-        bitonic_payload_sort_inner::<T, [T], P, true, false>(slice, pay, 0, slice.len());
+        bitonic_payload_sort_inner::<T, P, true>(slice, pay);
       } else {
-        bitonic_payload_sort_inner::<T, [T], P, false, true>(slice, pay, 0, slice.len());
+        bitonic_payload_sort_inner::<T, P, false>(slice, pay);
       }
     }
   });
@@ -369,14 +310,14 @@ where
       let pay = pay_nodes.shard_mut(i);
       if slice.len() > 1 {
         if bitonic_leaf_ascending(d, i) {
-          bitonic_payload_merge::<T, [T], P, true>(slice, pay, 0, slice.len());
+          bitonic_payload_merge::<T, P, true>(slice, pay);
         } else {
-          bitonic_payload_merge::<T, [T], P, false>(slice, pay, 0, slice.len());
+          bitonic_payload_merge::<T, P, false>(slice, pay);
         }
       }
     });
   }
-  bitonic_payload_merge::<T, [T], P, true>(arr, payload, 0, arr.len());
+  bitonic_payload_merge::<T, P, true>(arr, payload);
 }
 
 #[cfg(test)]

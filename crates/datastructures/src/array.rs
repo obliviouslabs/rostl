@@ -13,7 +13,7 @@ use rostl_oram::{
   prelude::PositionType,
   recursive_oram::RecursivePositionMap,
 };
-use rostl_primitives::{indexable::Length, traits::Cmov};
+use rostl_primitives::traits::Cmov;
 
 /// A fixed sized array defined at compile time.
 /// The size of the array is public.
@@ -53,8 +53,9 @@ where
   }
 }
 
-impl<T, const N: usize> Length for ShortArray<T, N> {
-  fn len(&self) -> usize {
+impl<T, const N: usize> ShortArray<T, N> {
+  /// Returns the fixed length of the array.
+  pub const fn len(&self) -> usize {
     N
   }
 }
@@ -117,8 +118,9 @@ where
   }
 }
 
-impl<T: Cmov + Pod, const N: usize> Length for LongArray<T, N> {
-  fn len(&self) -> usize {
+impl<T: Cmov + Pod, const N: usize> LongArray<T, N> {
+  /// Returns the fixed length of the array.
+  pub const fn len(&self) -> usize {
     N
   }
 }
@@ -237,8 +239,9 @@ where
   }
 }
 
-impl<T: Cmov + Pod, const N: usize> Length for FixedArray<T, N> {
-  fn len(&self) -> usize {
+impl<T: Cmov + Pod, const N: usize> FixedArray<T, N> {
+  /// Returns the fixed length of the array.
+  pub const fn len(&self) -> usize {
     N
   }
 }
@@ -337,9 +340,10 @@ where
   }
 }
 
-impl<T: Cmov + Pod> Length for DynamicArray<T> {
+impl<T: Cmov + Pod> DynamicArray<T> {
+  /// Returns the runtime length of the array.
   #[inline(always)]
-  fn len(&self) -> usize {
+  pub const fn len(&self) -> usize {
     self.pos_map.n
   }
 }
@@ -410,9 +414,10 @@ where
   }
 }
 
-impl<T: Cmov + Pod, const W: usize> Length for MultiWayArray<T, W> {
+impl<T: Cmov + Pod, const W: usize> MultiWayArray<T, W> {
+  /// Returns the length of each subarray.
   #[inline(always)]
-  fn len(&self) -> usize {
+  pub const fn len(&self) -> usize {
     self.pos_map[0].n
   }
 }

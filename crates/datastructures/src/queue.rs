@@ -3,8 +3,8 @@
 
 use bytemuck::{Pod, Zeroable};
 use rostl_primitives::{
-  cmov_body, cxchg_body, impl_cmov_for_generic_pod, indexable::Length, traits::_Cmovbase,
-  traits::Cmov,
+  cmov_body, cxchg_body, impl_cmov_for_generic_pod,
+  traits::{_Cmovbase, Cmov},
 };
 
 use crate::array::ShortArray;
@@ -122,13 +122,9 @@ where
     }
     self.lowest_timestamp.cmov(&second_lowest_timestamp, real);
   }
-}
 
-impl<T, const N: usize> Length for ShortQueue<T, N>
-where
-  T: Cmov + Pod + Default,
-{
-  fn len(&self) -> usize {
+  /// Returns the number of elements currently in the queue.
+  pub const fn len(&self) -> usize {
     self.size
   }
 }

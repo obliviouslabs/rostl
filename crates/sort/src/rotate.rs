@@ -1,30 +1,17 @@
 //! Implements oblivious shift and rotation algorithms.
 //!
 
-use assume::assume;
-use rostl_primitives::traits::{Cmov, CswapIndex};
+use rostl_primitives::traits::{cswap, Cmov};
 
-/// Reverses the region arr[start..end) in-place using oblivious conditional swaps.
-///
-/// # Behavior
-/// * If `enable` is true, the region arr[start..end) is reversed in-place.
-/// * If `enable` is false, the function has no effects.
-///
-/// # Oblivious
-/// * The function reveals `start` and `end`.
-fn reverse_region<T>(arr: &mut [T], start: usize, end: usize, enable: bool)
+/// Reverses `arr` in-place using oblivious conditional swaps.
+fn reverse_region<T>(arr: &mut [T], enable: bool)
 where
   T: Cmov + Copy,
 {
-  let len = end - start;
-  let half = len >> 1;
-  for i in 0..half {
-    let a = start + i;
-    let b = end - 1 - i;
-    assume!(unsafe: a < arr.len());
-    assume!(unsafe: b < arr.len());
-    // perform the pairwise swap only when `enable` is true; addresses touched are independent of `enable`.
-    arr.cswap(a, b, enable);
+  let half = arr.len() >> 1;
+  let (lo, hi) = arr.split_at_mut(arr.len() - half);
+  for (l, r) in lo[..half].iter_mut().zip(hi.iter_mut().rev()) {
+    cswap(l, r, enable);
   }
 }
 
@@ -50,9 +37,10 @@ where
   // pattern that would rotate by `s`, but we only actually swap when `(s & k) != 0`.
   while s < n {
     let enable = (s & k) != 0;
-    reverse_region(arr, 0, s, enable);
-    reverse_region(arr, s, n, enable);
-    reverse_region(arr, 0, n, enable);
+    let (first, rest) = arr.split_at_mut(s);
+    reverse_region(first, enable);
+    reverse_region(rest, enable);
+    reverse_region(arr, enable);
     s <<= 1;
   }
 }
