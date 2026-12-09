@@ -1,8 +1,10 @@
 //! Implements oblivious compaction algorithms.
 //!
 
+use crate::utils::par_depth;
 use assume::assume;
 use rostl_primitives::{
+  sharded_utils::{ParRunner, ShardBuf},
   traits::{Cmov, CswapIndex},
   utils::get_smaller_or_equal_power_of_two,
 };
@@ -245,6 +247,186 @@ where
   distribute_payload_offset(arr[n2..].as_mut(), &payload[n2..], (n1 - n2 + m) % n1);
 }
 
+fn compute_level_zs(n: usize, payload: &[usize], z: usize, depth: usize) -> Vec<Vec<usize>> {
+  let mut zs = Vec::with_capacity(depth + 1);
+  zs.push(vec![z]);
+  for d in 0..depth {
+    let block_len = n >> d;
+    let half = block_len >> 1;
+    let mut next = Vec::with_capacity(1 << (d + 1));
+    for (b, &z_cur) in zs[d].iter().enumerate() {
+      let start = b * block_len;
+      let m = payload[start + half] - payload[start];
+      next.push(z_cur % half);
+      next.push((z_cur + m) % half);
+    }
+    zs.push(next);
+  }
+  zs
+}
+
+fn butterfly_pass<T>(block: &mut [T], block_payload: &[usize], z: usize)
+where
+  T: Cmov + Copy,
+{
+  let n = block.len();
+  let half_n = n / 2;
+  let m = block_payload[half_n] - block_payload[0];
+  let zleft = z % half_n;
+  let zright = (z + m) % half_n;
+  let s_a = zleft + m >= half_n;
+  let s_b = z >= half_n;
+  let s = s_a ^ s_b;
+
+  for i in 0..half_n {
+    let left = i;
+    let right = i + half_n;
+    let cond = s ^ (i >= zright);
+    assume!(unsafe: left < block.len());
+    assume!(unsafe: right < block.len());
+    block.cswap(left, right, cond);
+  }
+}
+
+fn compact_payload_offset_par<T, R>(arr: &mut [T], payload: &[usize], z: usize, runner: &mut R)
+where
+  T: Cmov + Copy + Send,
+  R: ParRunner,
+{
+  let n = arr.len();
+  let depth = par_depth(n, runner.max_threads());
+  if depth == 0 {
+    compact_payload_offset(arr, payload, z);
+    return;
+  }
+
+  let zs = compute_level_zs(n, payload, z, depth);
+  let leaf_len = n >> depth;
+  let leaves = ShardBuf::new(arr, 1 << depth);
+  runner.par_for(leaves.num_shards(), |b| {
+    let block = leaves.shard_mut(b);
+    let start = b * leaf_len;
+    compact_payload_offset(block, &payload[start..=start + leaf_len], zs[depth][b]);
+  });
+
+  for (d, level_zs) in zs.iter().enumerate().take(depth).rev() {
+    if d == 0 {
+      butterfly_pass(arr, &payload[..=n], level_zs[0]);
+    } else {
+      let block_len = n >> d;
+      let blocks = ShardBuf::new(arr, 1 << d);
+      runner.par_for(blocks.num_shards(), |b| {
+        let block = blocks.shard_mut(b);
+        let start = b * block_len;
+        butterfly_pass(block, &payload[start..=start + block_len], level_zs[b]);
+      });
+    }
+  }
+}
+
+fn distribute_payload_offset_par<T, R>(arr: &mut [T], payload: &[usize], z: usize, runner: &mut R)
+where
+  T: Cmov + Copy + Send,
+  R: ParRunner,
+{
+  let n = arr.len();
+  let depth = par_depth(n, runner.max_threads());
+  if depth == 0 {
+    distribute_payload_offset(arr, payload, z);
+    return;
+  }
+
+  let zs = compute_level_zs(n, payload, z, depth);
+  for (d, level_zs) in zs.iter().enumerate().take(depth) {
+    if d == 0 {
+      butterfly_pass(arr, &payload[..=n], level_zs[0]);
+    } else {
+      let block_len = n >> d;
+      let blocks = ShardBuf::new(arr, 1 << d);
+      runner.par_for(blocks.num_shards(), |b| {
+        let block = blocks.shard_mut(b);
+        let start = b * block_len;
+        butterfly_pass(block, &payload[start..=start + block_len], level_zs[b]);
+      });
+    }
+  }
+
+  let leaf_len = n >> depth;
+  let leaves = ShardBuf::new(arr, 1 << depth);
+  runner.par_for(leaves.num_shards(), |b| {
+    let block = leaves.shard_mut(b);
+    let start = b * leaf_len;
+    distribute_payload_offset(block, &payload[start..=start + leaf_len], zs[depth][b]);
+  });
+}
+
+/// Stably compacts an array `arr` according to prefix-sum `payload` using `runner` for parallel top levels.
+pub fn compact_payload_par<T, R>(arr: &mut [T], payload: &[usize], runner: &mut R)
+where
+  T: Cmov + Copy + Send,
+  R: ParRunner,
+{
+  assume!(unsafe: arr.len() + 1 == payload.len());
+  let n = arr.len();
+  if n <= 1 {
+    return;
+  }
+
+  let n1 = get_smaller_or_equal_power_of_two(n);
+  let n2 = n - n1;
+
+  if n2 == 0 {
+    compact_payload_offset_par(arr, payload, 0, runner);
+    return;
+  }
+
+  let m = payload[n2] - payload[0];
+  compact_payload_par(&mut arr[..n2], &payload[..n2 + 1], runner);
+  compact_payload_offset_par(&mut arr[n2..], &payload[n2..], (n1 - n2 + m) % n1, runner);
+
+  for i in 0..n2 {
+    let left = i;
+    let right = i + n1;
+    assume!(unsafe: left < arr.len());
+    assume!(unsafe: right < arr.len());
+    arr.cswap(left, right, i >= m);
+  }
+}
+
+/// Distributes the elements of `arr` according to prefix-sum `payload` using `runner` for parallel top levels.
+pub fn distribute_payload_par<T, R>(arr: &mut [T], payload: &[usize], runner: &mut R)
+where
+  T: Cmov + Copy + Send,
+  R: ParRunner,
+{
+  assume!(unsafe: arr.len() + 1 == payload.len());
+  let n = arr.len();
+  if n <= 1 {
+    return;
+  }
+
+  let n1 = get_smaller_or_equal_power_of_two(n);
+  let n2 = n - n1;
+
+  if n2 == 0 {
+    distribute_payload_offset_par(arr, payload, 0, runner);
+    return;
+  }
+
+  let m = payload[n2] - payload[0];
+
+  for i in 0..n2 {
+    let left = i;
+    let right = i + n1;
+    assume!(unsafe: left < arr.len());
+    assume!(unsafe: right < arr.len());
+    arr.cswap(left, right, i >= m);
+  }
+
+  distribute_payload_par(&mut arr[..n2], &payload[..n2 + 1], runner);
+  distribute_payload_offset_par(&mut arr[n2..], &payload[n2..], (n1 - n2 + m) % n1, runner);
+}
+
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
@@ -353,6 +535,22 @@ mod tests {
       compact_payload(&mut arr1, &payload);
       distribute_payload(&mut arr1, &payload);
       assert_eq!(&arr1, &arr);
+    }
+  }
+
+  #[test]
+  fn test_compact_and_distribute_par() {
+    let mut rng = rand::rng();
+    for size in [2048usize, 3333] {
+      let arr: Vec<i32> = (0..size).map(|_| rng.random_range(0..100)).collect();
+      let mut arr1 = arr.clone();
+      let payload = compute_prefix_sum(&arr1, |x| *x % 2 == 0);
+      let mut runner = rostl_primitives::sharded_utils::ScopedParRunner(16);
+      compact_payload_par(&mut arr1, &payload, &mut runner);
+      let valid = payload[size];
+      assert!(arr1[..valid].iter().all(|x| *x % 2 != 0));
+      distribute_payload_par(&mut arr1, &payload, &mut runner);
+      assert_eq!(arr1, arr);
     }
   }
 }

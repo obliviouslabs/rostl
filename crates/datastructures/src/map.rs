@@ -2,13 +2,15 @@
 
 use ahash::RandomState;
 use bytemuck::{Pod, Zeroable};
-use rand::{rng, Rng};
+use rand::{RngCore, SeedableRng};
+use rand_chacha::ChaCha12Rng;
 use rostl_primitives::{
   cmov_body, cxchg_body, impl_cmov_for_generic_pod,
-  traits::{Cmov, _Cmovbase},
+  traits::{_Cmovbase, Cmov},
 };
 
 use seq_macro::seq;
+use static_assertions::const_assert;
 
 use crate::{array::MultiWayArray, queue::ShortQueue};
 
@@ -18,6 +20,7 @@ const INSERTION_QUEUE_MAX_SIZE: usize = 10;
 const DEAMORTIZED_INSERTIONS: usize = 2;
 // Number of elements in each map bucket.
 const BUCKET_SIZE: usize = 4;
+const_assert!(BUCKET_SIZE.is_power_of_two());
 
 use std::hash::Hash;
 
@@ -78,6 +81,7 @@ where
   fn update_if_exists(&mut self, real: bool, element: InlineElement<K, V>) -> bool {
     let mut updated = false;
     for i in 0..BUCKET_SIZE {
+      #[allow(clippy::needless_bitwise_bool)]
       let choice = real & !self.is_empty(i) & (self.elements[i].key == element.key);
       self.elements[i].value.cmov(&element.value, choice);
       updated.cmov(&true, choice);
@@ -88,6 +92,7 @@ where
   fn read_if_exists(&self, key: K, ret: &mut V) -> bool {
     let mut found = false;
     for i in 0..BUCKET_SIZE {
+      #[allow(clippy::needless_bitwise_bool)]
       let choice = !self.is_empty(i) & (self.elements[i].key == key);
       ret.cmov(&self.elements[i].value, choice);
       found.cmov(&true, choice);
@@ -139,6 +144,8 @@ where
   hash_builders: [RandomState; 2],
   /// The insertion queue
   insertion_queue: ShortQueue<InlineElement<K, V>, INSERTION_QUEUE_MAX_SIZE>,
+  /// Inline PRNG to avoid thread-local RNG lookups on every eviction
+  rng: ChaCha12Rng,
 }
 
 impl<K, V> UnsortedMap<K, V>
@@ -159,6 +166,7 @@ where
       table: MultiWayArray::new(table_size),
       hash_builders: [RandomState::new(), RandomState::new()],
       insertion_queue: ShortQueue::new(),
+      rng: ChaCha12Rng::from_os_rng(),
     }
   }
 
@@ -190,6 +198,7 @@ where
     // Tries to get the element from the deamortization queue:
     for i in 0..INSERTION_QUEUE_MAX_SIZE {
       let element = self.insertion_queue.elements.data[i];
+      #[allow(clippy::needless_bitwise_bool)]
       let found_local = !element.is_empty() & (element.value.key == key);
       ret.cmov(&element.value.value, found_local);
       found.cmov(&true, found_local);
@@ -214,7 +223,7 @@ where
         let choice = !done;
         let inserted = bucket.insert_if_available(choice, *element);
         done.cmov(&true, inserted);
-        let randidx = rng().random_range(0..BUCKET_SIZE);
+        let randidx = (self.rng.next_u32() as usize) & (BUCKET_SIZE - 1);
         bucket.elements[randidx].cxchg(element, !done);
       });
     }});
@@ -281,6 +290,7 @@ where
     // Tries to get the element from the deamortization queue:
     for i in 0..INSERTION_QUEUE_MAX_SIZE {
       let element = &mut self.insertion_queue.elements.data[i];
+      #[allow(clippy::needless_bitwise_bool)]
       let choice = !updated & !element.is_empty() & (element.value.key == key);
       element.value.value.cmov(&value, choice);
       updated.cmov(&true, choice);

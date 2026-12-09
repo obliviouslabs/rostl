@@ -17,10 +17,9 @@ rostl-sort.workspace = true
 
 ahash.workspace = true
 bytemuck.workspace = true
-kanal.workspace = true
-libc.workspace = true
 static_assertions.workspace = true
 rand.workspace = true
+rand_chacha.workspace = true
 seq-macro.workspace = true
 
 [dev-dependencies]

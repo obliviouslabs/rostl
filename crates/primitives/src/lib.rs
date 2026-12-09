@@ -8,6 +8,8 @@ pub mod indexable;
 
 pub mod ooption;
 
+pub mod sharded_utils;
+
 pub mod utils;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

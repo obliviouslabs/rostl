@@ -4,8 +4,12 @@
 use rostl_primitives::indexable::Indexable;
 use rostl_primitives::traits::{Cmov, CswapIndex};
 
+use crate::utils::par_depth;
 use assume::assume;
-use rostl_primitives::utils::get_strictly_bigger_power_of_two;
+use rostl_primitives::{
+  sharded_utils::{ParRunner, ShardBuf},
+  utils::get_strictly_bigger_power_of_two,
+};
 
 macro_rules! __bitonic_merge_pow2_body
 {
@@ -130,7 +134,7 @@ macro_rules! bitonic_expressions {
 fn bitonic_merge<T, C, const UP: bool>(arr: &mut C, start: usize, size: usize)
 where
   T: Ord + Cmov + Copy,
-  C: Indexable<T>,
+  C: Indexable<T> + ?Sized,
 {
   bitonic_expressions!(arr);
   __bitonic_merge_body!(arr, start, size, swap_function, merge_pow2_call, merge_call);
@@ -140,7 +144,7 @@ where
 fn bitonic_merge_pow2<T, C, const UP: bool>(arr: &mut C, start: usize, size: usize)
 where
   T: Ord + Cmov + Copy,
-  C: Indexable<T>,
+  C: Indexable<T> + ?Sized,
 {
   bitonic_expressions!(arr);
   __bitonic_merge_pow2_body!(arr, start, size, swap_function);
@@ -152,7 +156,7 @@ fn bitonic_sort_inner<T, C, const UP: bool, const DOWN: bool>(
   size: usize,
 ) where
   T: Ord + Cmov + Copy,
-  C: Indexable<T>,
+  C: Indexable<T> + ?Sized,
 {
   bitonic_expressions!(arr);
   __bitonic_sort_inner_body!(arr, start, size, sort_inner_call, merge_call);
@@ -171,7 +175,7 @@ fn bitonic_sort_inner<T, C, const UP: bool, const DOWN: bool>(
 pub fn bitonic_sort<T, C>(arr: &mut C)
 where
   T: Ord + Cmov + Copy,
-  C: Indexable<T>,
+  C: Indexable<T> + ?Sized,
 {
   if arr.len() <= 1 {
     return;
@@ -282,6 +286,99 @@ where
   bitonic_payload_sort_inner::<T, C, P, true, false>(arr, payload, 0, arr.len());
 }
 
+#[inline]
+const fn bitonic_leaf_ascending(depth: usize, task_id: usize) -> bool {
+  ((depth ^ task_id.count_ones() as usize) & 1) == 0
+}
+
+/// Sorts the given slice in parallel at the top recursion levels using `runner`.
+/// Falls back to sequential `bitonic_sort` when `arr.len()` is small or `runner.max_threads() <= 1`.
+pub fn bitonic_sort_par<T, R>(arr: &mut [T], runner: &mut R)
+where
+  T: Ord + Cmov + Copy + Send,
+  R: ParRunner,
+{
+  let depth = par_depth(arr.len(), runner.max_threads());
+  if depth == 0 {
+    bitonic_sort(arr);
+    return;
+  }
+
+  let leaves = ShardBuf::from_binary_tree(arr, depth);
+  runner.par_for(leaves.num_shards(), |i| {
+    let slice = leaves.shard_mut(i);
+    if slice.len() > 1 {
+      if bitonic_leaf_ascending(depth, i) {
+        bitonic_sort_inner::<T, [T], true, false>(slice, 0, slice.len());
+      } else {
+        bitonic_sort_inner::<T, [T], false, true>(slice, 0, slice.len());
+      }
+    }
+  });
+
+  for d in (1..depth).rev() {
+    let nodes = ShardBuf::from_binary_tree(arr, d);
+    runner.par_for(nodes.num_shards(), |i| {
+      let slice = nodes.shard_mut(i);
+      if slice.len() > 1 {
+        if bitonic_leaf_ascending(d, i) {
+          bitonic_merge::<T, [T], true>(slice, 0, slice.len());
+        } else {
+          bitonic_merge::<T, [T], false>(slice, 0, slice.len());
+        }
+      }
+    });
+  }
+  bitonic_merge::<T, [T], true>(arr, 0, arr.len());
+}
+
+/// Sorts `arr` alongside `payload` in parallel at the top recursion levels using `runner`.
+/// Falls back to sequential `bitonic_payload_sort` when `arr.len()` is small or `runner.max_threads() <= 1`.
+pub fn bitonic_payload_sort_par<T, P, R>(arr: &mut [T], payload: &mut [P], runner: &mut R)
+where
+  T: Ord + Cmov + Copy + Send,
+  P: Cmov + Copy + Send,
+  R: ParRunner,
+{
+  assert!(arr.len() == payload.len());
+  let depth = par_depth(arr.len(), runner.max_threads());
+  if depth == 0 {
+    bitonic_payload_sort(arr, payload);
+    return;
+  }
+
+  let arr_leaves = ShardBuf::from_binary_tree(arr, depth);
+  let pay_leaves = ShardBuf::from_binary_tree(payload, depth);
+  runner.par_for(arr_leaves.num_shards(), |i| {
+    let slice = arr_leaves.shard_mut(i);
+    let pay = pay_leaves.shard_mut(i);
+    if slice.len() > 1 {
+      if bitonic_leaf_ascending(depth, i) {
+        bitonic_payload_sort_inner::<T, [T], P, true, false>(slice, pay, 0, slice.len());
+      } else {
+        bitonic_payload_sort_inner::<T, [T], P, false, true>(slice, pay, 0, slice.len());
+      }
+    }
+  });
+
+  for d in (1..depth).rev() {
+    let arr_nodes = ShardBuf::from_binary_tree(arr, d);
+    let pay_nodes = ShardBuf::from_binary_tree(payload, d);
+    runner.par_for(arr_nodes.num_shards(), |i| {
+      let slice = arr_nodes.shard_mut(i);
+      let pay = pay_nodes.shard_mut(i);
+      if slice.len() > 1 {
+        if bitonic_leaf_ascending(d, i) {
+          bitonic_payload_merge::<T, [T], P, true>(slice, pay, 0, slice.len());
+        } else {
+          bitonic_payload_merge::<T, [T], P, false>(slice, pay, 0, slice.len());
+        }
+      }
+    });
+  }
+  bitonic_payload_merge::<T, [T], P, true>(arr, payload, 0, arr.len());
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -344,6 +441,30 @@ mod tests {
       assert_eq!(payload.len(), sz);
       for (i, v) in arr.iter().enumerate() {
         assert_eq!(*v, i as u32);
+        assert_eq!(payload[i], 1000 + i as u32);
+      }
+    }
+  }
+
+  #[test]
+  fn test_bitonic_sort_par() {
+    let mut runner = rostl_primitives::sharded_utils::ScopedParRunner(16);
+    for sz in [3333usize, 5555] {
+      let mut arr: Vec<u32> = (0..sz as u32).rev().collect();
+      let mut payload: Vec<u32> = (1000..1000 + sz as u32).rev().collect();
+      for i in 0..sz {
+        let j = rand::rng().random_range(0..sz);
+        arr.swap(i, j);
+        payload.swap(i, j);
+      }
+
+      let mut par_only = arr.clone();
+      bitonic_sort_par(&mut par_only, &mut runner);
+      bitonic_payload_sort_par(&mut arr, &mut payload, &mut runner);
+
+      for i in 0..sz {
+        assert_eq!(par_only[i], i as u32);
+        assert_eq!(arr[i], i as u32);
         assert_eq!(payload[i], 1000 + i as u32);
       }
     }

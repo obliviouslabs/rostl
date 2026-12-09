@@ -6,7 +6,7 @@ use rostl_oram::{
   heap_tree::HeapTree,
   prelude::{PositionType, K},
 };
-use rostl_primitives::traits::{Cmov, _Cmovbase};
+use rostl_primitives::traits::{_Cmovbase, Cmov};
 use rostl_primitives::{cmov_body, cxchg_body, impl_cmov_for_generic_pod};
 
 #[derive(Clone, Copy, Debug, Zeroable)]
@@ -70,6 +70,7 @@ where
     let mut min_node = *self.metadata.get_path_at_depth(0, 0);
 
     for elem in &self.data.stash[0..S] {
+      #[allow(clippy::needless_bitwise_bool)]
       let should_mov = (!elem.is_empty()) & (elem.value.key < min_node.value.key);
       min_node.cmov(elem, should_mov);
     }
@@ -119,13 +120,16 @@ where
 
     for elems in data.stash[S..(S + self.data.h * Z)].chunks(2).rev() {
       for elem in elems {
+        #[allow(clippy::needless_bitwise_bool)]
         let should_mov = (!elem.is_empty()) & (elem.value.key < curr_min.value.key);
         curr_min.cmov(elem, should_mov);
       }
 
       if h_index != metadata.height {
+        #[allow(clippy::needless_bitwise_bool)]
         let sibling = metadata.get_sibling(h_index, pos);
 
+        #[allow(clippy::needless_bitwise_bool)]
         let should_mov = (!sibling.is_empty()) & (sibling.value.key < curr_min.value.key);
         curr_min.cmov(sibling, should_mov);
       }

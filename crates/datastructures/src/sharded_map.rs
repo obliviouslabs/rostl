@@ -1,835 +1,399 @@
-//! Implements map related data structures.
+//! Implements a sharded oblivious hashmap distributed across worker threads.
 
 use ahash::RandomState;
 use bytemuck::{Pod, Zeroable};
 use rostl_primitives::{
   cmov_body, cxchg_body, impl_cmov_for_generic_pod,
   ooption::OOption,
-  traits::{Cmov, _Cmovbase},
+  sharded_utils::{ShardBuf, WorkerPool},
+  traits::{_Cmovbase, Cmov},
 };
 use rostl_sort::{
-  bitonic::{bitonic_payload_sort, bitonic_sort},
-  compaction::{compact, compact_payload, distribute_payload},
+  bitonic::{bitonic_payload_sort_par, bitonic_sort_par},
+  compaction::{compact_payload_par, distribute_payload_par},
 };
+use static_assertions::const_assert;
 
 use crate::map::{OHash, UnsortedMap};
-use kanal::{bounded, unbounded, Receiver, Sender};
-// use crossbeam::channel::{bounded, unbounded, Receiver, Sender};
-use std::{
-  io,
-  sync::{Arc, Barrier},
-  thread,
-};
-// use tracing::info;
 
 /// Number of partitions in the map.
 const P: usize = 15;
+const_assert!(P > 0);
 
-/// The replies from the worker thread to the main thread.
-enum Reply<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord,
-  V: Cmov + Pod + Default + std::fmt::Debug,
-  BatchBlock<K, V>: Ord + Send,
-{
-  Blocks { pid: usize, blocks: Vec<BatchBlock<K, V>> },
-  Unit(()),
-}
-
-enum Replyv2<V>
-where
-  V: Cmov + Pod + Default + std::fmt::Debug,
-{
-  Blocks { pid: usize, offset: usize, values: Vec<OOption<V>> },
-  Unit(()),
-}
-
-/// The command sent to the worker thread to perform a batch operation.
+/// Routing entry for a batch element: stores `key`, target `partition`, and input index `order`.
 ///
-enum Cmd<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord,
-  V: Cmov + Pod + Default + std::fmt::Debug + Eq,
-  BatchBlock<K, V>: Ord + Send,
-{
-  /// Get a batch of blocks from the map.
-  Get {
-    blocks: Vec<BatchBlock<K, V>>,
-    ret_tx: Sender<Reply<K, V>>,
-  },
-  /// Insert a batch of blocks into the map.
-  Insert {
-    blocks: Vec<BatchBlock<K, V>>,
-    ret_tx: Sender<Reply<K, V>>,
-  },
-  Getv2 {
-    offset: usize,
-    blocks: Vec<K>,
-  },
-  Insertv2 {
-    blocks: Vec<KeyWithPartValue<K, V>>,
-  },
-  // Shutdown the worker thread.
-  Shutdown,
+/// `partition` and `order` sit adjacent under `#[repr(C, align(8))]` so `KeyWithPart<u64>` stays
+/// 16 bytes (avoiding the 24-byte padding of `{ partition, key, order }`). `Ord` compares
+/// `(partition, key, order)` branchlessly via `cmov`: grouping by `partition` first, placing
+/// equal `key`s adjacent for deduplication second, and breaking ties by `order` third so the
+/// first occurrence wins.
+#[repr(C, align(8))]
+#[derive(Debug, Default, Clone, Copy, Zeroable, PartialEq, Eq)]
+struct KeyWithPart<K> {
+  key: K,
+  partition: u32,
+  order: u32,
 }
+// Safety: `#[repr(C, align(8))]` over `K: Pod` and two `u32`s, zero-initialized in scratch buffers.
+unsafe impl<K: Pod> Pod for KeyWithPart<K> {}
+impl_cmov_for_generic_pod!(KeyWithPart<K>; where K: Pod);
 
-/// A worker is the thread that manages a partition of the map.
-/// Worker threads are kept hot while while there are new queries to process.
-#[derive(Debug)]
-struct Worker<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord,
-  V: Cmov + Pod + Default + std::fmt::Debug + Eq,
-  BatchBlock<K, V>: Ord + Send,
-{
-  tx: Sender<Cmd<K, V>>,
-  join_handle: Option<thread::JoinHandle<()>>,
-}
+impl<K: Pod + Ord> KeyWithPart<K> {
+  #[inline]
+  fn cmp_ct(&self, other: &Self) -> std::cmp::Ordering {
+    let part = self.partition.cmp(&other.partition) as i8;
+    let key = self.key.cmp(&other.key) as i8;
+    let ord = self.order.cmp(&other.order) as i8;
 
-#[allow(unused)]
-fn pin_current_thread_to(cpu: usize) -> io::Result<()> {
-  unsafe {
-    let mut set: libc::cpu_set_t = std::mem::zeroed();
-    libc::CPU_ZERO(&mut set);
-    libc::CPU_SET(cpu, &mut set);
-    let ret = libc::pthread_setaffinity_np(
-      libc::pthread_self(),
-      std::mem::size_of::<libc::cpu_set_t>(),
-      &raw const set,
-    );
-    if ret != 0 {
-      return Err(io::Error::from_raw_os_error(ret));
-    }
-  }
-  Ok(())
-}
-
-fn set_current_thread_rt(priority: i32) -> io::Result<()> {
-  unsafe {
-    // Check range with sched_get_priority_min/max(SCHED_FIFO)
-    let ret = libc::setpriority(libc::PRIO_PROCESS, 0, priority);
-    if ret != 0 {
-      eprintln!("setpriority failed: {}", std::io::Error::last_os_error());
-    }
-  }
-  Ok(())
-}
-
-impl<K, V> Worker<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord + Send,
-  V: Cmov + Pod + Default + std::fmt::Debug + Send + Eq,
-  BatchBlock<K, V>: Ord + Send,
-{
-  /// Creates a new worker partition `pid`, with max size `n`.
-  ///
-  fn new(
-    n: usize,
-    pid: usize,
-    startup_barrier: Arc<Barrier>,
-    reply_channel: Sender<Replyv2<V>>,
-  ) -> Self {
-    let (tx, rx): (Sender<Cmd<_, _>>, Receiver<_>) = unbounded();
-
-    let handler = thread::Builder::new()
-      .name(format!("partition-{pid}"))
-      .spawn(move || {
-        // pin thread to CPU
-        // pin_current_thread_to(pid).expect("failed to pin thread to CPU");
-        set_current_thread_rt(0).expect("failed to set thread to real-time priority");
-
-        // block until all workers are running
-        startup_barrier.wait();
-
-        // Thread local variables:
-        // Thread-local map for this worker:
-        //
-        let mut map = UnsortedMap::<K, V>::new(n);
-
-        loop {
-          let cmd = match rx.recv() {
-            Ok(cmd) => cmd,
-            Err(_) => {
-              panic!("worker thread command channel disconnected unexpectedly");
-            }
-          };
-
-          match cmd {
-            Cmd::Get { mut blocks, ret_tx } => {
-              for blk in &mut blocks {
-                blk.v = OOption::new(Default::default(), true);
-                blk.v.is_some = map.get(blk.k, &mut blk.v.value);
-              }
-              let _ = ret_tx.send(Reply::Blocks { pid, blocks }); // move blocks back
-            }
-            Cmd::Insert { blocks, ret_tx } => {
-              for blk in &blocks {
-                map.insert_cond(blk.k, blk.v.value, blk.v.is_some);
-              }
-              let _ = ret_tx.send(Reply::Unit(()));
-            }
-            Cmd::Getv2 { offset, blocks } => {
-              let mut values = vec![OOption::<V>::default(); blocks.len()];
-              for (i, k) in blocks.iter().enumerate() {
-                values[i].is_some = map.get(*k, &mut values[i].value);
-              }
-              let _ = reply_channel.send(Replyv2::Blocks { pid, offset, values });
-              // move blocks back
-            }
-            Cmd::Insertv2 { blocks } => {
-              for blk in &blocks {
-                let real = blk.partition == pid;
-                map.insert_cond(blk.key, blk.value, real);
-              }
-              let _ = reply_channel.send(Replyv2::Unit(()));
-            }
-            Cmd::Shutdown => break,
-          }
-        }
-      })
-      .expect("failed to spawn worker thread");
-
-    Self { tx, join_handle: Some(handler) }
+    let mut res = ord;
+    res.cmov(&key, key != 0);
+    res.cmov(&part, part != 0);
+    res.cmp(&0)
   }
 }
 
-impl<K, V> Drop for Worker<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord,
-  V: Cmov + Pod + Default + std::fmt::Debug + Eq,
-  BatchBlock<K, V>: Ord + Send,
-{
-  fn drop(&mut self) {
-    // Send a shutdown command to the worker thread.
-    let _ = self.tx.send(Cmd::Shutdown);
-    // Wait for the worker thread to finish.
-    match self.join_handle.take() {
-      Some(handle) => {
-        let _ = handle.join();
+impl<K: Pod + Ord> PartialOrd for KeyWithPart<K> {
+  #[inline]
+  fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl<K: Pod + Ord> Ord for KeyWithPart<K> {
+  #[inline]
+  fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    self.cmp_ct(other)
+  }
+}
+
+/// Reusable coordinator-side scratch buffers across batch calls to avoid repeated heap allocations.
+#[derive(Debug, Default)]
+struct Scratch<K, V: Cmov + Pod> {
+  /// Keys tagged with target partition and original batch index (`len = b * P`).
+  keyinfo: Vec<KeyWithPart<K>>,
+  /// Values routed alongside `keyinfo` during `insert_batch` (`len = b * P`).
+  vals: Vec<V>,
+  /// Per-query lookup results returned by workers and un-routed back to input order (`len = b * P`).
+  res: Vec<OOption<V>>,
+  /// Original input indices saved after sorting `get_batch` keys so results restore input order.
+  order: Vec<u32>,
+  /// Prefix sum marking first occurrences of unique keys (`len = n + 1`).
+  prefix_sum_1: Vec<usize>,
+  /// Prefix sum mapping compacted unique keys into `P` partition slots of size `b` (`len = b * P + 1`).
+  prefix_sum_2: Vec<usize>,
+}
+
+/// Computes a safe per-partition batch size `b` for `n` queries.
+const fn compute_safe_batch_size(n: usize) -> usize {
+  if n == 0 {
+    return 0;
+  }
+  let min_b = n.div_ceil(P);
+
+  // Bernstein bound with L = 31 >= ln(P * 2^40) = 44 * ln(2):
+  // b >= n/P + L/3 + sqrt((L/3)^2 + 2 * L * n * (P - 1) / P^2)
+  const L: u128 = 31;
+  let pl = (P as u128) * L;
+  let rad = pl * pl + 18 * L * (n as u128) * ((P - 1) as u128);
+  let isq = rad.isqrt();
+  let ceil_sqrt = if isq * isq < rad { isq + 1 } else { isq };
+  let b_bern = (3 * (n as u128) + pl + ceil_sqrt).div_ceil(3 * (P as u128)) as usize;
+
+  // Tighten small n via k-subset union bound: C(n, k) * P * P^-k <= 2^-40 <=> C(n, k) * 2^40 <= P^(k-1).
+  let mut b_small = n;
+  if n <= 128 {
+    let mut comb: u128 = 1;
+    let mut p_pow: u128 = 1;
+    let mut k = 1usize;
+    while k <= n {
+      let Some(prod) = comb.checked_mul((n - k + 1) as u128) else {
+        break;
+      };
+      comb = prod / (k as u128);
+      if comb <= (p_pow >> 40) {
+        b_small = k - 1;
+        break;
       }
-      None => {
-        panic!("Exception while dropping worker thread, handler was already taken");
-      }
+      let Some(next_p) = p_pow.checked_mul(P as u128) else {
+        break;
+      };
+      p_pow = next_p;
+      k += 1;
     }
+  }
+
+  let best = if b_small < b_bern { b_small } else { b_bern };
+  let capped = if best < n { best } else { n };
+  if capped > min_b {
+    capped
+  } else {
+    min_b
   }
 }
 
-/// A sharded hashmap implementation.
-/// The map is split across multiple partitions and each partition is a separate hashmap.
-/// Queries are resolved in batches, to not leak the number of queries that go to each partition.
-/// # Parameters
-/// * `K`: The type of the keys in the map.
-/// * `V`: The type of the values in the map.
-/// * `P`: The number of partitions in the map.
-/// * `B`: The maximum number of non-distinct keys in any partition in a batch.
+/// A sharded oblivious hashmap.
+///
+/// The map is split across `P` worker partitions, each backed by an `UnsortedMap`.
+/// Queries and insertions execute in uniform padded batches per partition so the
+/// access pattern does not leak how many keys map to each partition.
 #[derive(Debug)]
 pub struct ShardedMap<K, V>
 where
   K: OHash + Pod + Default + std::fmt::Debug + Send + Ord,
-  V: Cmov + Pod + Default + std::fmt::Debug + Send + Eq,
-  BatchBlock<K, V>: Ord + Send,
+  V: Cmov + Pod + Default + std::fmt::Debug + Send,
 {
-  /// Number of elements in the map
+  /// Number of elements currently stored in the map.
   size: usize,
-  /// capacity
+  /// Total capacity rounded up to a multiple of `P`.
   capacity: usize,
-  /// The partitions of the map.
-  workers: [Worker<K, V>; P],
-  /// The random state used for hashing.
+  /// Hasher used to assign keys to partitions.
   random_state: RandomState,
-  /// Channel for quickly receiving replies from worker threads.
-  response_channel: Receiver<Replyv2<V>>,
-}
-
-/// A block in a batch, that contains the key, the value and the index of the block in the original full batch.
-#[repr(C)]
-#[derive(Default, Debug, Clone, Copy, Zeroable, PartialEq, Eq, PartialOrd, Ord)]
-pub struct BatchBlock<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord,
-  V: Cmov + Pod + Default + std::fmt::Debug,
-{
-  index: usize,
-  k: K,
-  v: OOption<V>,
-}
-unsafe impl<K, V> Pod for BatchBlock<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord,
-  V: Cmov + Pod + Default + std::fmt::Debug,
-{
-}
-impl_cmov_for_generic_pod!(BatchBlock<K, V>; where K: OHash + Pod + Default + std::fmt::Debug + Ord, V: Cmov + Pod + Default + std::fmt::Debug);
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Zeroable, PartialEq, Eq)]
-struct KeyWithPart<K>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized,
-{
-  partition: usize,
-  key: K,
-}
-unsafe impl<K> Pod for KeyWithPart<K> where K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized {}
-impl_cmov_for_generic_pod!(KeyWithPart<K>; where K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized);
-
-impl<K> KeyWithPart<K>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized,
-{
-  fn cmp_ct(&self, other: &Self) -> std::cmp::Ordering {
-    let part = self.partition.cmp(&other.partition) as i8;
-    let key = self.key.cmp(&other.key) as i8;
-
-    let mut res = part;
-    res.cmov(&key, part == 0);
-
-    res.cmp(&0)
-  }
-}
-
-#[allow(clippy::non_canonical_partial_ord_impl)]
-impl<K> PartialOrd for KeyWithPart<K>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized,
-{
-  fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-    Some(self.cmp_ct(other))
-  }
-}
-
-#[allow(clippy::non_canonical_partial_ord_impl)]
-impl<K> Ord for KeyWithPart<K>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized,
-{
-  fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-    self.cmp_ct(other)
-  }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Zeroable, PartialEq, Eq)]
-struct KeyWithPartValue<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized,
-  V: Cmov + Pod + Default + std::fmt::Debug + Eq,
-{
-  partition: usize,
-  key: K,
-  value: V,
-}
-unsafe impl<K, V> Pod for KeyWithPartValue<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized,
-  V: Cmov + Pod + Default + std::fmt::Debug + Eq,
-{
-}
-impl_cmov_for_generic_pod!(KeyWithPartValue<K, V>; where K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized, V: Cmov + Pod + Default + std::fmt::Debug +Eq);
-
-impl<K, V> KeyWithPartValue<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized,
-  V: Cmov + Pod + Default + std::fmt::Debug + Eq,
-{
-  fn cmp_ct(&self, other: &Self) -> std::cmp::Ordering {
-    let part = self.partition.cmp(&other.partition) as i8;
-    let key = self.key.cmp(&other.key) as i8;
-
-    let mut res = part;
-    res.cmov(&key, part == 0);
-
-    res.cmp(&0)
-  }
-}
-
-#[allow(clippy::non_canonical_partial_ord_impl)]
-impl<K, V> PartialOrd for KeyWithPartValue<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized,
-  V: Cmov + Pod + Default + std::fmt::Debug + Eq,
-{
-  fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-    Some(self.cmp_ct(other))
-  }
-}
-
-#[allow(clippy::non_canonical_partial_ord_impl)]
-impl<K, V> Ord for KeyWithPartValue<K, V>
-where
-  K: OHash + Pod + Default + std::fmt::Debug + Ord + Sized,
-  V: Cmov + Pod + Default + std::fmt::Debug + Eq,
-{
-  fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-    self.cmp_ct(other)
-  }
+  /// Persistent partition worker pool.
+  pool: WorkerPool<UnsortedMap<K, V>, P>,
+  /// Reusable scratch buffers to avoid per-batch heap allocations.
+  scratch: Scratch<K, V>,
 }
 
 impl<K, V> ShardedMap<K, V>
 where
-  K: OHash + Default + std::fmt::Debug + Send + Ord + Pod + Sized,
-  V: Cmov + Pod + Default + std::fmt::Debug + Send + Eq,
-  BatchBlock<K, V>: Ord + Send,
+  K: OHash + Pod + Default + std::fmt::Debug + Send + Ord,
+  V: Cmov + Pod + Default + std::fmt::Debug + Send,
 {
-  /// Creates a new `ShardedMap` with the given number of partitions.
+  /// Creates a new `ShardedMap` with total capacity at least `capacity` (rounded up to `P`).
   pub fn new(capacity: usize) -> Self {
-    let per_part = capacity.div_ceil(P);
-    let startup = Arc::new(Barrier::new(P + 1));
-
-    let (reply_tx, response_channel) = unbounded::<Replyv2<V>>();
-
-    let workers =
-      std::array::from_fn(|i| Worker::new(per_part, i, startup.clone(), reply_tx.clone()));
-
-    // wait until all workers have reached their barrier
-    startup.wait();
-
+    let partition_capacity = capacity.div_ceil(P).max(1);
     Self {
       size: 0,
-      capacity: per_part * P,
-      workers,
+      capacity: partition_capacity * P,
       random_state: RandomState::new(),
-      response_channel,
+      pool: WorkerPool::new(move |_| UnsortedMap::new(partition_capacity)),
+      scratch: Scratch::default(),
     }
   }
 
   #[inline(always)]
-  fn get_partition(&self, key: &K) -> usize {
-    (self.random_state.hash_one(key) % P as u64) as usize
+  fn get_partition(&self, key: &K) -> u32 {
+    (self.random_state.hash_one(key) % P as u64) as u32
   }
 
-  /// Computes a safe batch size B for a given number of distinct queries N.
-  /// # Preconditions
-  /// * N >= P log P
-  pub const fn compute_safe_batch_size(&self, n: usize) -> usize {
-    let a = n.div_ceil(P) + (n * (P.ilog2() as usize + 1)).div_ceil(P).isqrt() + 20; // Safety margin for small N
-    if a < n {
-      a
-    } else {
-      n
-    }
-  }
-
-  /// Reads N values from the map, leaking only `N` and `B`, but not any information about the keys (doesn't leak the number of keys to each partition).
-  /// # Preconditions
-  /// * No repeated keys in the input array.
-  /// * There are at most `b` queries to each partition.
-  pub fn get_batch_distinct(&mut self, keys: &[K], b: usize) -> Vec<OOption<V>> {
-    let n: usize = keys.len();
-    assert!(b <= n, "batch size b must be <= number of keys");
-
-    // 1. Create P arrays of size N.
-    // let mut per_p: [[BatchBlock<K, V>; N]; P] =
-    //   [unsafe { std::mem::MaybeUninit::<[BatchBlock<K, V>; N]>::uninit().assume_init() }; P];
-    let mut per_p: [Box<Vec<BatchBlock<K, V>>>; P] =
-      std::array::from_fn(|_| Box::new(vec![BatchBlock::default(); n]));
-
-    const INVALID_ID: usize = usize::MAX;
-
-    // 2. Map each key at index i to a partition: to p[h(keys[i])][i],
-    // UNDONE(git-65): this is O(P*n), we could do n log^2 n
-    for (i, k) in keys.iter().enumerate() {
-      let target_p = self.get_partition(k);
-      for (p, partition) in per_p.iter_mut().enumerate() {
-        partition[i].k = *k;
-        partition[i].index = i;
-        partition[i].index.cmov(&INVALID_ID, target_p != p);
-      }
-    }
-
-    // 3. Apply oblivious compaction to each partition.
-    for partition in &mut per_p {
-      let cnt = compact(partition, |x: &BatchBlock<K, V>| x.index == INVALID_ID);
-      // UNDONE(git-64): deal with overflow.
-      assert!(cnt <= b);
-    }
-
-    let (done_tx, done_rx) = bounded::<Reply<K, V>>(P);
-
-    // 4. Read the first B values from each partition in the corresponding partition.
-    for (p, partition) in per_p.iter_mut().enumerate() {
-      let blocks: Vec<BatchBlock<K, V>> = partition[..b].to_vec();
-      self.workers[p].tx.send(Cmd::Get { blocks, ret_tx: done_tx.clone() }).unwrap();
-    }
-
-    // 5. Collect the first B values from each partition into the results array.
-    let mut merged: Vec<BatchBlock<K, V>> = vec![BatchBlock::default(); P * b];
-
-    for _ in 0..P {
-      match done_rx.recv().unwrap() {
-        Reply::Blocks { pid, blocks } => {
-          for i in 0..b {
-            merged[pid * b + i] = blocks[i];
-          }
-        }
-        _ => panic!("unexpected reply from worker thread (probably early termination?)"),
-      }
-    }
-
-    // 6. Oblivious sort according to the index (we actually have P sorted arrays already, so we just need to merge them).
-    bitonic_sort(&mut merged);
-
-    // 7. Return the first n values from the results array.
-    let mut ret: Vec<OOption<V>> = vec![OOption::default(); n];
-
-    for i in 0..n {
-      ret[i] = merged[i].v;
-    }
-
-    ret
-  }
-
-  /// Reads N values from the map, leaking only `N` and `B`, but not any information about the keys (doesn't leak the number of keys to each partition).
-  /// # Preconditions
-  /// * There are at most `b` queries to each partition (statistically likely).
-  pub fn get_batch(&mut self, keys: &[K], b: usize) -> Vec<OOption<V>> {
-    // info!("get_batch called with n = {}, b = {}", keys.len(), b);
-    // let now = std::time::Instant::now();
-    let n: usize = keys.len();
-    assert!(n > 0, "get_batch requires at least one key");
-    assert!(b <= n, "batch size b must be <= number of keys");
+  /// Obliviously routes `keys` (and optional `values`) into `P` contiguous partition slices
+  /// in `self.scratch`, returning the number of distinct keys routed.
+  fn prepare_batches<const DEDUP: bool>(&mut self, keys: &[K], values: Option<&[V]>) -> usize {
+    let n = keys.len();
+    assert!(n <= u32::MAX as usize, "batch size exceeds u32::MAX");
+    let b = compute_safe_batch_size(n);
     let bp = b * P;
-    assert!(b >= n.div_ceil(P), "batch size b must be >= n/P to avoid overflow");
-    const SUBTASK_SIZE: usize = 32;
 
-    // 1. Sort the keys by partition.
-    let mut keyinfo = vec![KeyWithPart { partition: P, key: K::default() }; bp];
-    for i in 0..n {
-      keyinfo[i].key = keys[i];
-      keyinfo[i].partition = self.get_partition(&keys[i]);
+    self.scratch.keyinfo.resize(bp, KeyWithPart::zeroed());
+    for (i, &k) in keys.iter().enumerate() {
+      let partition = self.get_partition(&k);
+      let slot = &mut self.scratch.keyinfo[i];
+      slot.key = k;
+      slot.partition = partition;
+      slot.order = i as u32;
+    }
+    for slot in &mut self.scratch.keyinfo[n..bp] {
+      slot.key = K::zeroed();
+      slot.partition = P as u32;
+      slot.order = u32::MAX;
     }
 
-    let mut index_map_1 = (0..n).collect::<Vec<usize>>();
-    bitonic_payload_sort::<KeyWithPart<K>, [KeyWithPart<K>], usize>(
-      &mut keyinfo[..n],
-      &mut index_map_1,
-    );
-
-    // 2. Compute unique keys for each partition and remove duplicates to the end.
-    let mut par_load = [0; P];
-    let mut prefix_sum_1 = vec![0; n + 1];
-
-    prefix_sum_1[1] = 1;
-    for (j, load) in par_load.iter_mut().enumerate() {
-      let cond = keyinfo[0].partition == j;
-      load.cmov(&1, cond);
+    if let Some(vals) = values {
+      self.scratch.vals.resize(bp, V::default());
+      self.scratch.vals[..n].copy_from_slice(vals);
     }
-    for i in 1..n {
-      let new_key = keyinfo[i].key != keyinfo[i - 1].key;
-      prefix_sum_1[i + 1] = prefix_sum_1[i];
 
-      let alt = prefix_sum_1[i] + 1;
-      prefix_sum_1[i + 1].cmov(&alt, new_key);
-
-      for (j, load) in par_load.iter_mut().enumerate() {
-        let cond = keyinfo[i].partition == j;
-        let alt = *load + 1;
-        load.cmov(&alt, cond & new_key);
+    if values.is_some() {
+      bitonic_payload_sort_par(
+        &mut self.scratch.keyinfo[..n],
+        &mut self.scratch.vals[..n],
+        &mut self.pool,
+      );
+    } else {
+      bitonic_sort_par(&mut self.scratch.keyinfo[..n], &mut self.pool);
+      self.scratch.order.resize(n, 0);
+      for (dst, src) in self.scratch.order.iter_mut().zip(&self.scratch.keyinfo[..n]) {
+        *dst = src.order;
       }
     }
-    // for i in n..(np + 1) {
-    //   prefix_sum_1[i] = prefix_sum_1[n];
-    // }
 
-    for (j, load) in par_load.iter().enumerate() {
-      assert!(*load <= b, "Too many distinct keys in partition {j}: {}, increase b", *load);
+    let mut par_load = [0usize; P];
+    if DEDUP {
+      self.scratch.prefix_sum_1.resize(n + 1, 0);
+      self.scratch.prefix_sum_1[0] = 0;
+      self.scratch.prefix_sum_1[1] = 1;
+      for (j, load) in par_load.iter_mut().enumerate() {
+        load.cmov(&1, self.scratch.keyinfo[0].partition == j as u32);
+      }
+      for i in 1..n {
+        let new_key = self.scratch.keyinfo[i].key != self.scratch.keyinfo[i - 1].key;
+        let prev = self.scratch.prefix_sum_1[i];
+        let mut ps = prev;
+        let alt = prev + 1;
+        ps.cmov(&alt, new_key);
+        self.scratch.prefix_sum_1[i + 1] = ps;
+
+        if values.is_some() {
+          self.scratch.keyinfo[i].partition.cmov(&(P as u32), !new_key);
+        }
+
+        let part = self.scratch.keyinfo[i].partition;
+        for (j, load) in par_load.iter_mut().enumerate() {
+          #[allow(clippy::needless_bitwise_bool)]
+          let cond = (part == j as u32) & new_key;
+          let alt_load = *load + 1;
+          load.cmov(&alt_load, cond);
+        }
+      }
+
+      compact_payload_par(
+        &mut self.scratch.keyinfo[..n],
+        &self.scratch.prefix_sum_1,
+        &mut self.pool,
+      );
+      if values.is_some() {
+        compact_payload_par(
+          &mut self.scratch.vals[..n],
+          &self.scratch.prefix_sum_1,
+          &mut self.pool,
+        );
+      }
+    } else {
+      for entry in &self.scratch.keyinfo[..n] {
+        let part = entry.partition;
+        for (j, load) in par_load.iter_mut().enumerate() {
+          let alt = *load + 1;
+          load.cmov(&alt, part == j as u32);
+        }
+      }
     }
 
-    compact_payload(&mut keyinfo[..n], &prefix_sum_1);
+    for (j, &load) in par_load.iter().enumerate() {
+      assert!(load <= b, "Too many distinct keys in partition {j}: {load}, exceeds b={b}");
+    }
 
-    // 3. Create a distribution of the unique keys to partitions.
-    let mut par_load_ps = [0; P + 1];
+    let mut par_load_ps = [0usize; P + 1];
     for j in 0..P {
       par_load_ps[j + 1] = par_load_ps[j] + par_load[j];
     }
-    let mut prefix_sum_2 = vec![0; bp + 1];
-    for j in 0..P {
+    self.scratch.prefix_sum_2.resize(bp + 1, 0);
+    self.scratch.prefix_sum_2[0] = 0;
+    for (j, (&load, &base)) in par_load.iter().zip(&par_load_ps[..P]).enumerate() {
       for i in 0..b {
         let mut rank_in_part = i + 1;
-        rank_in_part.cmov(&par_load[j], rank_in_part > par_load[j]);
-        prefix_sum_2[j * b + i + 1] = par_load_ps[j] + rank_in_part;
-      }
-    }
-    distribute_payload(&mut keyinfo, &prefix_sum_2);
-
-    // info!("get_batch preprocessing took {:?}", now.elapsed());
-    // let now = std::time::Instant::now();
-
-    let mut sent_count = 0;
-    // 4. Read the first B values from each partition in the corresponding partition.
-    for j in 0..P {
-      for k in 0..b.div_ceil(SUBTASK_SIZE) {
-        let offset = k * SUBTASK_SIZE;
-        let low = j * b + offset;
-        let high = (low + SUBTASK_SIZE).min((j + 1) * b);
-        let blocks: Vec<K> = keyinfo[low..high].iter().map(|x| x.key).collect();
-        self.workers[j].tx.send(Cmd::Getv2 { offset, blocks }).unwrap();
-        sent_count += 1;
+        rank_in_part.cmov(&load, rank_in_part > load);
+        self.scratch.prefix_sum_2[j * b + i + 1] = base + rank_in_part;
       }
     }
 
-    let mut res = vec![OOption::<V>::default(); bp];
-
-    for _ in 0..sent_count {
-      match self.response_channel.recv().unwrap() {
-        Replyv2::Blocks { pid, offset, values } => {
-          for (val, res) in
-            values.iter().zip(res.iter_mut().skip(pid * b + offset)).take(SUBTASK_SIZE)
-          {
-            *res = *val;
-          }
-        }
-        _ => panic!("unexpected reply from worker thread (probably early termination?)"),
-      }
-    }
-    // info!("get_batch querying took {:?}", now.elapsed());
-    // let now = std::time::Instant::now();
-
-    // 5. Undo compaction and distribution of the results.
-    compact_payload(&mut res, &prefix_sum_2);
-    distribute_payload(&mut res[..n], &prefix_sum_1);
-
-    for i in 1..n {
-      let cond = prefix_sum_1[i] == prefix_sum_1[i - 1];
-      let copy = res[i - 1];
-      res[i].cmov(&copy, cond);
+    distribute_payload_par(&mut self.scratch.keyinfo, &self.scratch.prefix_sum_2, &mut self.pool);
+    if values.is_some() {
+      distribute_payload_par(&mut self.scratch.vals, &self.scratch.prefix_sum_2, &mut self.pool);
     }
 
-    res.truncate(n);
-    bitonic_payload_sort(&mut index_map_1[..n], &mut res);
-
-    // info!("get_batch postprocessing took {:?}", now.elapsed());
-
-    res
+    par_load_ps[P]
   }
 
-  /// Leaky version of `get_batch_distinct`, which will return values for repeated keys and leak the size of the largest partition.
-  /// # Safety
-  /// * This function will leak the size of the largest partition, which with repeated queries can be used to infer the mapping of keys to partitions.
-  #[deprecated(
-    note = "This function is unsafe because it can potentially leak information about keys to partition mapping. Use get_batch_distinct instead."
-  )]
-  pub unsafe fn get_batch_leaky(&mut self, keys: &[K]) -> Vec<OOption<V>> {
-    let n: usize = keys.len();
-    let mut b = 0;
+  fn get_batch_inner<const DEDUP: bool>(&mut self, keys: &[K]) -> Vec<OOption<V>> {
+    let n = keys.len();
+    assert!(n > 0, "get_batch requires at least one key");
 
-    // 1. Create P arrays of size N.
-    // let mut per_p: [[BatchBlock<K, V>; N]; P] =
-    //   [unsafe { std::mem::MaybeUninit::<[BatchBlock<K, V>; N]>::uninit().assume_init() }; P];
-    let mut per_p: [Box<Vec<BatchBlock<K, V>>>; P] =
-      std::array::from_fn(|_| Box::new(vec![BatchBlock::default(); n]));
+    self.prepare_batches::<DEDUP>(keys, None);
 
-    const INVALID_ID: usize = usize::MAX;
-
-    // 2. Map each key at index i to a partition: to p[h(keys[i])][i],
-    // UNDONE(git-65): this is O(P*n), we could do n log^2 n
-    for (i, k) in keys.iter().enumerate() {
-      let target_p = self.get_partition(k);
-      for (p, partition) in per_p.iter_mut().enumerate() {
-        partition[i].k = *k;
-        partition[i].index = i;
-        partition[i].index.cmov(&INVALID_ID, target_p != p);
-      }
-    }
-
-    // 3. Apply oblivious compaction to each partition.
-    for partition in &mut per_p {
-      let cnt = compact(partition, |x: &BatchBlock<K, V>| x.index == INVALID_ID);
-      b = b.max(cnt);
-    }
-
-    let (done_tx, done_rx) = bounded::<Reply<K, V>>(P);
-
-    // 4. Read the first B values from each partition in the corresponding partition.
-    for (p, partition) in per_p.iter_mut().enumerate() {
-      let blocks: Vec<BatchBlock<K, V>> = partition[..b].to_vec();
-      self.workers[p].tx.send(Cmd::Get { blocks, ret_tx: done_tx.clone() }).unwrap();
-    }
-
-    // 5. Collect the first B values from each partition into the results array.
-    let mut merged: Vec<BatchBlock<K, V>> = vec![BatchBlock::default(); P * b];
-
-    for _ in 0..P {
-      match done_rx.recv().unwrap() {
-        Reply::Blocks { pid, blocks } => {
-          for i in 0..b {
-            merged[pid * b + i] = blocks[i];
-          }
+    self.scratch.res.resize(self.scratch.keyinfo.len(), OOption::default());
+    {
+      let keys_buf = ShardBuf::from_slice(&self.scratch.keyinfo, P);
+      let out_buf = ShardBuf::new(&mut self.scratch.res, P);
+      self.pool.exec_all(|map, pid| {
+        let keys = keys_buf.shard(pid);
+        let out = out_buf.shard_mut(pid);
+        for (entry, slot) in keys.iter().zip(out.iter_mut()) {
+          let mut val = V::default();
+          let is_some = map.get(entry.key, &mut val);
+          *slot = OOption::new(val, is_some);
         }
-        _ => panic!("unexpected reply from worker thread (probably early termination?)"),
+      });
+    }
+
+    compact_payload_par(&mut self.scratch.res, &self.scratch.prefix_sum_2, &mut self.pool);
+    if DEDUP {
+      distribute_payload_par(
+        &mut self.scratch.res[..n],
+        &self.scratch.prefix_sum_1,
+        &mut self.pool,
+      );
+      for i in 1..n {
+        let is_dup = self.scratch.prefix_sum_1[i + 1] == self.scratch.prefix_sum_1[i];
+        let prev = self.scratch.res[i - 1];
+        self.scratch.res[i].cmov(&prev, is_dup);
       }
     }
 
-    // 6. Oblivious sort according to the index (we actually have P sorted arrays already, so we just need to merge them).
-    bitonic_sort(&mut merged);
+    bitonic_payload_sort_par(&mut self.scratch.order, &mut self.scratch.res[..n], &mut self.pool);
 
-    // 7. Return the first n values from the results array.
-    let mut ret: Vec<OOption<V>> = vec![OOption::default(); n];
-
-    for i in 0..n {
-      ret[i] = merged[i].v;
-    }
-
-    ret
+    self.scratch.res[..n].to_vec()
   }
 
-  /// Inserts a batch of N distinct key-value pairs into the map, distributing them across partitions.
+  fn insert_batch_inner<const DEDUP: bool>(&mut self, keys: &[K], values: &[V]) {
+    let n = keys.len();
+    assert!(n > 0, "insert_batch requires at least one key");
+    assert!(n == values.len(), "Invalid input: keys and values must have the same length");
+
+    let distinct = self.prepare_batches::<DEDUP>(keys, Some(values));
+    assert!(self.size + distinct <= self.capacity, "Map is full, cannot insert more elements.");
+
+    {
+      let keys_buf = ShardBuf::from_slice(&self.scratch.keyinfo, P);
+      let vals_buf = ShardBuf::from_slice(&self.scratch.vals, P);
+      self.pool.exec_all(|map, pid| {
+        let keys = keys_buf.shard(pid);
+        let vals = vals_buf.shard(pid);
+        for (entry, &val) in keys.iter().zip(vals.iter()) {
+          map.insert_cond(entry.key, val, entry.partition == pid as u32);
+        }
+      });
+    }
+
+    self.size += distinct;
+  }
+
+  /// Reads `keys` from the map, leaking only `keys.len()`.
   ///
   /// # Preconditions
-  /// * No repeated keys in the input array.
-  /// * All of the inserted keys are not already present in the map.
-  /// * There is enough space in the map to insert all `N` keys.
-  /// * There are at most `b` queries to each partition.
-  pub fn insert_batch_distinct(&mut self, keys: &[K], values: &[V], b: usize) {
-    let n = keys.len();
-    assert!(n == values.len(), "Invalid input: keys and values must have the same length");
-    assert!(self.size + n <= self.capacity, "Map is full, cannot insert more elements.");
-    assert!(b <= n, "batch size b must be <= number of keys");
-
-    // 1. Create P arrays of size N.
-    let mut per_p: [Box<Vec<BatchBlock<K, V>>>; P] =
-      std::array::from_fn(|_| Box::new(vec![BatchBlock::default(); n]));
-
-    const INVALID_ID: usize = usize::MAX;
-
-    // 2. Map each key at index i to a partition: to p[h(keys[i])][i],
-    // UNDONE(git-65): this is O(P*N), we could do N log^2 N
-    for (i, k) in keys.iter().enumerate() {
-      let target_p = self.get_partition(k);
-      for (p, partition) in per_p.iter_mut().enumerate() {
-        partition[i].k = *k;
-        partition[i].v = OOption::new(values[i], true);
-        partition[i].index = i;
-        partition[i].index.cmov(&INVALID_ID, target_p != p);
-      }
-    }
-
-    // 3. Apply oblivious compaction to each partition.
-    for partition in &mut per_p {
-      let cnt = compact(partition, |x| x.index == INVALID_ID);
-
-      // UNDONE(git-64): deal with overflow.
-      assert!(cnt <= b);
-    }
-
-    let (done_tx, done_rx) = bounded::<Reply<K, V>>(P);
-
-    // 4. Insert the first b values from each partition in the corresponding partition.
-    for (p, partition) in per_p.iter_mut().enumerate() {
-      let blocks: Vec<BatchBlock<K, V>> = partition[..b].to_vec();
-      self.workers[p].tx.send(Cmd::Insert { blocks, ret_tx: done_tx.clone() }).unwrap();
-    }
-
-    // 5. Receive the write receipts from the worker threads.
-    for _i in 0..P {
-      match done_rx.recv().unwrap() {
-        Reply::Unit(()) => {}
-        _ => {
-          panic!("unexpected reply from worker thread (probably early termination?)");
-        }
-      }
-    }
-
-    // 6. Update the size of the map.
-    self.size += n;
+  /// * `!keys.is_empty()` and no repeated keys in `keys`.
+  pub fn get_batch_distinct(&mut self, keys: &[K]) -> Vec<OOption<V>> {
+    self.get_batch_inner::<false>(keys)
   }
 
-  /// Reads N values from the map, leaking only `N` and `B`, but not any information about the keys (doesn't leak the number of keys to each partition).
+  /// Reads `keys` from the map (allowing repeated keys), leaking only `keys.len()`.
+  ///
   /// # Preconditions
-  /// * There are at most `b` queries to each partition (statistically likely).
-  /// # Behavior
-  /// * If a key appears multiple times in the input array, only the value corresponding to its first occurrence is used.
-  pub fn insert_batch(&mut self, keys: &[K], values: &[V], b: usize) {
-    let n: usize = keys.len();
-    assert!(n > 0, "get_batch requires at least one key");
-    assert!(b <= n, "batch size b must be <= number of keys");
-    let bp = b * P;
-    assert!(b >= n.div_ceil(P), "batch size b must be >= n/P to avoid overflow");
+  /// * `!keys.is_empty()`.
+  pub fn get_batch(&mut self, keys: &[K]) -> Vec<OOption<V>> {
+    self.get_batch_inner::<true>(keys)
+  }
 
-    // 1. Sort the keys by partition.
-    let mut keyinfo =
-      vec![KeyWithPartValue { partition: P, key: K::default(), value: V::default() }; bp];
-    for i in 0..n {
-      keyinfo[i].key = keys[i];
-      keyinfo[i].value = values[i];
-      keyinfo[i].partition = self.get_partition(&keys[i]);
-    }
+  /// Inserts a batch of distinct key-value pairs into the map.
+  ///
+  /// # Preconditions
+  /// * `!keys.is_empty()` and no repeated keys in `keys`.
+  /// * None of the inserted keys are already present in the map.
+  /// * Enough remaining capacity to insert `keys.len()` items.
+  /// * `keys.len() == values.len()`.
+  pub fn insert_batch_distinct(&mut self, keys: &[K], values: &[V]) {
+    self.insert_batch_inner::<false>(keys, values);
+  }
 
-    let mut index_map_1 = (0..n).collect::<Vec<usize>>();
-    bitonic_payload_sort::<KeyWithPartValue<K, V>, [KeyWithPartValue<K, V>], usize>(
-      &mut keyinfo[..n],
-      &mut index_map_1,
-    );
-
-    // 2. Compute unique keys for each partition and remove duplicates to the end.
-    let mut par_load = [0; P];
-    let mut prefix_sum_1 = vec![0; n + 1];
-
-    prefix_sum_1[1] = 1;
-    for (j, load) in par_load.iter_mut().enumerate() {
-      let cond = keyinfo[0].partition == j;
-      load.cmov(&1, cond);
-    }
-    for i in 1..n {
-      let new_key = keyinfo[i].key != keyinfo[i - 1].key;
-      prefix_sum_1[i + 1] = prefix_sum_1[i];
-
-      let alt = prefix_sum_1[i] + 1;
-      prefix_sum_1[i + 1].cmov(&alt, new_key);
-      keyinfo[i].partition.cmov(&P, !new_key); // Mark duplicate keys as belonging to an invalid partition
-
-      for (j, load) in par_load.iter_mut().enumerate() {
-        let cond = keyinfo[i].partition == j;
-        let alt = *load + 1;
-        load.cmov(&alt, cond & new_key);
-      }
-    }
-    // for i in n..(np + 1) {
-    //   prefix_sum_1[i] = prefix_sum_1[n];
-    // }
-
-    for (j, load) in par_load.iter().enumerate() {
-      assert!(*load <= b, "Too many distinct keys in partition {j}: {}, increase b", *load);
-    }
-
-    compact_payload(&mut keyinfo[..n], &prefix_sum_1);
-
-    // 3. Create a distribution of the unique keys to partitions.
-    let mut par_load_ps = [0; P + 1];
-    for j in 0..P {
-      par_load_ps[j + 1] = par_load_ps[j] + par_load[j];
-    }
-    self.size += par_load_ps[P];
-
-    let mut prefix_sum_2 = vec![0; bp + 1];
-    for j in 0..P {
-      for i in 0..b {
-        let mut rank_in_part = i + 1;
-        rank_in_part.cmov(&par_load[j], rank_in_part > par_load[j]);
-        prefix_sum_2[j * b + i + 1] = par_load_ps[j] + rank_in_part;
-      }
-    }
-    distribute_payload(&mut keyinfo, &prefix_sum_2);
-
-    // 4. Read the first B values from each partition in the corresponding partition.
-    const SUBTASK_SIZE: usize = 32;
-    let mut sent_count = 0;
-    for j in 0..P {
-      for k in 0..b.div_ceil(SUBTASK_SIZE) {
-        let low = j * b + k * SUBTASK_SIZE;
-        let high = (low + SUBTASK_SIZE).min((j + 1) * b);
-        let blocks: Vec<KeyWithPartValue<K, V>> = keyinfo[low..high].to_vec();
-        self.workers[j].tx.send(Cmd::Insertv2 { blocks }).unwrap();
-        sent_count += 1;
-      }
-    }
-
-    for _ in 0..sent_count {
-      match self.response_channel.recv().unwrap() {
-        Replyv2::Unit(()) => {}
-        _ => panic!("unexpected reply from worker thread (probably early termination?)"),
-      }
-    }
+  /// Inserts a batch of key-value pairs into the map (allowing repeated keys).
+  /// If a key appears multiple times in `keys`, only the value of its first occurrence is used.
+  ///
+  /// # Preconditions
+  /// * `!keys.is_empty()`.
+  /// * None of the inserted keys are already present in the map.
+  /// * Enough remaining capacity to insert the distinct keys.
+  /// * `keys.len() == values.len()`.
+  pub fn insert_batch(&mut self, keys: &[K], values: &[V]) {
+    self.insert_batch_inner::<true>(keys, values);
   }
 }
 
@@ -837,8 +401,6 @@ where
 mod tests {
   use super::*;
 
-  // For all the tests below we keep b == N so that
-  // the per‑partition overflow assert! in the map never fires.
   const N: usize = 4;
 
   #[test]
@@ -854,9 +416,8 @@ mod tests {
     let requested = 100;
     let map: ShardedMap<u64, u64> = ShardedMap::new(requested);
 
-    // Inside the same module we can see private fields.
     let per_part = requested.div_ceil(P);
-    assert_eq!(map.capacity, per_part * P); // rounded up
+    assert_eq!(map.capacity, per_part * P);
     assert_eq!(map.size, 0);
   }
 
@@ -867,27 +428,13 @@ mod tests {
     let keys: [u64; N] = [1, 2, 3, 4];
     let values: [u64; N] = [10, 20, 30, 40];
 
-    map.insert_batch_distinct(&keys, &values, N);
+    map.insert_batch_distinct(&keys, &values);
 
-    let results = map.get_batch_distinct(&keys, N);
-    for i in 0..N {
-      assert!(results[i].is_some(), "key {} missing", keys[i]);
-      assert_eq!(results[i].unwrap(), values[i]);
-    }
-
-    #[allow(deprecated)]
-    {
-      let results = unsafe { map.get_batch_leaky(&keys) };
+    for results in [map.get_batch_distinct(&keys), map.get_batch(&keys)] {
       for i in 0..N {
         assert!(results[i].is_some(), "key {} missing", keys[i]);
         assert_eq!(results[i].unwrap(), values[i]);
       }
-    }
-
-    let results = map.get_batch(&keys, N);
-    for i in 0..N {
-      assert!(results[i].is_some(), "key {} missing", keys[i]);
-      assert_eq!(results[i].unwrap(), values[i]);
     }
   }
 
@@ -896,76 +443,77 @@ mod tests {
     let mut map: ShardedMap<u64, u64> = ShardedMap::new(16);
 
     let absent: [u64; N] = [100, 200, 300, 400];
-    let results = map.get_batch_distinct(&absent, N);
-
-    for r in &results {
-      assert!(!r.is_some());
-    }
-
-    #[allow(deprecated)]
-    {
-      let results = unsafe { map.get_batch_leaky(&absent) };
-      for r in &results {
-        assert!(!r.is_some());
-      }
-    }
-
-    let absent: [u64; N] = [100, 200, 300, 400];
-    let results = map.get_batch(&absent, N);
-
-    for r in &results {
-      assert!(!r.is_some());
+    for results in [map.get_batch_distinct(&absent), map.get_batch(&absent)] {
+      assert!(results.iter().all(|r| !r.is_some()));
     }
   }
 
   #[test]
   fn size_updates_after_insert() {
-    let mut map: ShardedMap<u64, u64> = ShardedMap::new(16);
-
     let keys: [u64; N] = [11, 22, 33, 44];
     let values: [u64; N] = [111, 222, 333, 444];
 
-    map.insert_batch_distinct(&keys, &values, N);
+    let mut map: ShardedMap<u64, u64> = ShardedMap::new(16);
+    map.insert_batch_distinct(&keys, &values);
     assert_eq!(map.size, N);
 
     let mut map: ShardedMap<u64, u64> = ShardedMap::new(16);
-    map.insert_batch(&keys, &values, N);
+    map.insert_batch(&keys, &values);
     assert_eq!(map.size, N);
   }
 
   #[test]
   fn compute_safe_batch_size_works() {
-    let map: ShardedMap<u64, u64> = ShardedMap::new(16);
+    assert_eq!(compute_safe_batch_size(0), 0);
 
-    // N >= P log P
-    assert_eq!(P, 15);
-
-    let n = 100;
-    let b = map.compute_safe_batch_size(n);
-    assert!(b >= n.div_ceil(P));
-    assert_eq!(b, 32);
-
-    let n = 1000;
-    let b = map.compute_safe_batch_size(n);
-    assert!(b >= n.div_ceil(P));
-    assert_eq!(b, 103);
-
-    let n = 4096;
-    let b = map.compute_safe_batch_size(n);
-    assert!(b >= n.div_ceil(P));
-    assert_eq!(b, 327);
-
-    let n = 8192;
-    let b = map.compute_safe_batch_size(n);
-    assert!(b >= n.div_ceil(P));
-    assert_eq!(b, 613);
-
-    for i in 1..100 {
-      for j in 1..100 {
+    for i in 1..60 {
+      for j in 1..60 {
         let n = i * j * P;
-        let b = map.compute_safe_batch_size(n);
+        let b = compute_safe_batch_size(n);
         assert!(b >= n.div_ceil(P));
         assert!(b <= n);
+      }
+    }
+  }
+
+  #[test]
+  fn duplicate_keys_first_wins_and_propagates() {
+    let mut map: ShardedMap<u64, u64> = ShardedMap::new(32);
+
+    let ins_keys = [5, 5, 7, 5, 9, 7];
+    let ins_vals = [50, 999, 70, 888, 90, 777];
+    map.insert_batch(&ins_keys, &ins_vals);
+    assert_eq!(map.size, 3);
+
+    let qry_keys = [5, 5, 7, 99, 9, 5, 7, 99];
+    let res = map.get_batch(&qry_keys);
+    let expected = [Some(50), Some(50), Some(70), None, Some(90), Some(50), Some(70), None];
+    for (got, exp) in res.iter().zip(expected) {
+      match exp {
+        Some(v) => assert_eq!(got.unwrap(), v),
+        None => assert!(!got.is_some()),
+      }
+    }
+  }
+
+  #[test]
+  fn large_parallel_batch_roundtrip() {
+    const M: usize = 2048;
+    let mut map: ShardedMap<u32, u64> = ShardedMap::new(M * 2);
+
+    let keys: Vec<u32> = (0..M as u32).map(|i| i % 1024).collect();
+    let vals: Vec<u64> = (0..M as u64).map(|i| i * 10 + 1).collect();
+    map.insert_batch(&keys, &vals);
+    assert_eq!(map.size, 1024);
+
+    let qry: Vec<u32> =
+      (0..M as u32).map(|i| if i % 4 == 0 { 5000 + i } else { i % 1024 }).collect();
+    let res = map.get_batch(&qry);
+    for (i, &k) in qry.iter().enumerate() {
+      if k >= 1024 {
+        assert!(!res[i].is_some());
+      } else {
+        assert_eq!(res[i].unwrap(), (k as u64) * 10 + 1);
       }
     }
   }

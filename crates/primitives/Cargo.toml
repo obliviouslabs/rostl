@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 assume.workspace = true
 bytemuck.workspace = true
+kanal.workspace = true
 static_assertions.workspace = true
 
 [dev-dependencies]
