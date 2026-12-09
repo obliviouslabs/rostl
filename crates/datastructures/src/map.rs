@@ -188,7 +188,7 @@ where
     });
 
     // Tries to get the element from the deamortization queue:
-    for i in 0..self.insertion_queue.size {
+    for i in 0..INSERTION_QUEUE_MAX_SIZE {
       let element = self.insertion_queue.elements.data[i];
       let found_local = !element.is_empty() & (element.value.key == key);
       ret.cmov(&element.value.value, found_local);
@@ -279,7 +279,7 @@ where
     });
 
     // Tries to get the element from the deamortization queue:
-    for i in 0..self.insertion_queue.size {
+    for i in 0..INSERTION_QUEUE_MAX_SIZE {
       let element = &mut self.insertion_queue.elements.data[i];
       let choice = !updated & !element.is_empty() & (element.value.key == key);
       element.value.value.cmov(&value, choice);
