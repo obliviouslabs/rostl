@@ -2,7 +2,6 @@
 //!
 use std::borrow::Borrow;
 
-use crate::prelude::K;
 use bytemuck::Pod;
 use rostl_primitives::traits::Cmov;
 use rostl_sort::rotate::rotate_left;
@@ -115,18 +114,18 @@ where
     Self { data: vec![T::default(); max_n] }
   }
   ///linear scan the entire array, move the element out when index matches
-  pub fn read(&self, index: K, ret: &mut T) {
+  pub fn read(&self, index: usize, ret: &mut T) {
     debug_assert!(index < self.data.len());
     oblivious_read_index(&self.data, index, ret);
   }
   ///linear scan the entire array, write to the index if the index matches
-  pub fn write(&mut self, index: K, value: T) {
+  pub fn write(&mut self, index: usize, value: T) {
     debug_assert!(index < self.data.len());
     oblivious_write_index(&mut self.data, index, value);
   }
 
   ///linear scan the entire array, read the element out when index matches, write to the index if the index matches
-  pub fn read_update(&mut self, index: K, value: T, ret: &mut T) {
+  pub fn read_update(&mut self, index: usize, value: T, ret: &mut T) {
     oblivious_read_update_index(&mut self.data, index, ret, value);
   }
 

@@ -4,7 +4,7 @@ use rand::{rng, Rng};
 use rostl_oram::{
   circuit_oram::{write_block_to_empty_slot, Block, CircuitORAM, S},
   heap_tree::HeapTree,
-  prelude::{PositionType, K},
+  prelude::{DefaultKey, PositionType},
 };
 use rostl_primitives::traits::{_Cmovbase, Cmov};
 use rostl_primitives::{cmov_body, cxchg_body, impl_cmov_for_generic_pod};
@@ -17,7 +17,7 @@ where
   V: Cmov + Pod,
 {
   /// The key associated with the heap element.
-  pub key: K,
+  pub key: usize,
   /// The value associated with the heap element.
   pub value: V,
 }
@@ -25,7 +25,7 @@ unsafe impl<V: Cmov + Pod> Pod for HeapElement<V> {}
 impl_cmov_for_generic_pod!(HeapElement<V>; where V: Cmov + Pod);
 impl<V: Cmov + Pod> Default for HeapElement<V> {
   fn default() -> Self {
-    Self { key: K::MAX, value: V::zeroed() }
+    Self { key: usize::MAX, value: V::zeroed() }
   }
 }
 
@@ -46,8 +46,8 @@ where
   pub metadata: HeapTree<Block<HeapElement<V>>>,
   /// maximum size of the heap.
   pub max_size: usize,
-  /// timestamp: usize,
-  pub timestamp: K,
+  /// timestamp: `DefaultKey`,
+  pub timestamp: DefaultKey,
 }
 
 impl<V> Heap<V>
@@ -112,7 +112,7 @@ where
     let metadata = &mut self.metadata;
 
     let mut curr_min = Block::<HeapElement<V>>::default();
-    curr_min.value.key = K::MAX;
+    curr_min.value.key = usize::MAX;
 
     for depth in (0..data.h).rev() {
       let bucket = data.tree.get_path_at_depth(depth, pos);
@@ -137,10 +137,10 @@ where
   /// Inserts a new element `value` with priority `key` into the heap.
   /// # Returns
   /// * the position and timestamp of the inserted element.
-  pub fn insert(&mut self, key: K, value: V) -> (PositionType, K) {
+  pub fn insert(&mut self, key: usize, value: V) -> (PositionType, DefaultKey) {
     let mut rng = rng();
     let new_pos = rng.random_range(0..self.data.max_n as PositionType);
-    let oram_key: K = self.timestamp;
+    let oram_key: DefaultKey = self.timestamp;
     self.timestamp += 1;
     let heap_value = HeapElement::<V> { key, value };
 
@@ -161,7 +161,7 @@ where
   /// Deletes an element from the heap given it's timestamp and path.
   /// # Behavior
   /// * If the element is not in the heap, nothing happens.
-  pub fn delete(&mut self, pos: PositionType, timestamp: K) {
+  pub fn delete(&mut self, pos: PositionType, timestamp: DefaultKey) {
     self.data.remove_element_on_path(pos, timestamp);
     self.data.evict_once_fast(pos);
     self.update_min(pos);

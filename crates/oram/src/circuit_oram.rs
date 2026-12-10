@@ -11,7 +11,11 @@ use rostl_primitives::{
 };
 
 use crate::heap_tree::HeapTree;
-use crate::prelude::{PositionType, DUMMY_POS, K};
+use crate::prelude::{DefaultKey, PositionType, DUMMY_POS};
+
+/// Trait bound for ORAM block identifiers.
+pub trait OramKey: Cmov + Pod + PartialEq + Copy + Default + std::fmt::Debug {}
+impl<T: Cmov + Pod + PartialEq + Copy + Default + std::fmt::Debug> OramKey for T {}
 
 /// Blocks per bucket
 pub const Z: usize = 2;
@@ -29,12 +33,12 @@ const MAX_HEIGHT: usize = 33;
 /// # Note
 /// * It is wrong to assume anything about the block being empty or not based on the key, please use pos.
 ///
-#[repr(align(8))]
 #[repr(C)]
 #[derive(Clone, Copy, Zeroable)]
-pub struct Block<V>
+pub struct Block<V, K = DefaultKey>
 where
   V: Cmov + Pod,
+  K: Cmov + Pod,
 {
   /// The position of the block
   pub pos: PositionType,
@@ -43,27 +47,29 @@ where
   /// The data stored in the block
   pub value: V,
 }
-unsafe impl<V: Cmov + Pod> Pod for Block<V> {}
+unsafe impl<V: Cmov + Pod, K: Cmov + Pod> Pod for Block<V, K> {}
 
-impl<T: Cmov + Pod> Default for Block<T> {
+impl<V: Cmov + Pod, K: Cmov + Pod> Default for Block<V, K> {
   fn default() -> Self {
-    Self { pos: DUMMY_POS, key: 0, value: T::zeroed() }
+    Self { pos: DUMMY_POS, key: K::zeroed(), value: V::zeroed() }
   }
 }
 
-impl<T: Cmov + Pod + std::fmt::Debug> std::fmt::Debug for Block<T> {
+impl<V: Cmov + Pod + std::fmt::Debug, K: Cmov + Pod + std::fmt::Debug> std::fmt::Debug
+  for Block<V, K>
+{
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     if self.pos == DUMMY_POS {
       write!(f, ".")
     } else {
-      write!(f, "Block {{ pos: {}, key: {}, value: {:?} }}", self.pos, self.key, self.value)
+      write!(f, "Block {{ pos: {}, key: {:?}, value: {:?} }}", self.pos, self.key, self.value)
     }
   }
 }
 
-impl_cmov_for_generic_pod!(Block<V>;  where V: Cmov + Pod);
+impl_cmov_for_generic_pod!(Block<V, K>; where V: Cmov + Pod, K: Cmov + Pod);
 
-impl<V: Cmov + Pod> Block<V> {
+impl<V: Cmov + Pod, K: Cmov + Pod> Block<V, K> {
   /// Checks if the block is empty or not
   pub const fn is_empty(&self) -> bool {
     self.pos == DUMMY_POS
@@ -73,11 +79,12 @@ impl<V: Cmov + Pod> Block<V> {
 /// A bucket in the ORAM tree
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, Zeroable)]
-pub struct Bucket<V>(pub [Block<V>; Z])
+pub struct Bucket<V, K = DefaultKey>(pub [Block<V, K>; Z])
 where
-  V: Cmov + Pod;
-unsafe impl<V: Cmov + Pod> Pod for Bucket<V> {}
-impl_cmov_for_generic_pod!(Bucket<V>; where V: Cmov + Pod);
+  V: Cmov + Pod,
+  K: Cmov + Pod;
+unsafe impl<V: Cmov + Pod, K: Cmov + Pod> Pod for Bucket<V, K> {}
+impl_cmov_for_generic_pod!(Bucket<V, K>; where V: Cmov + Pod, K: Cmov + Pod);
 
 /// The Circuit ORAM structure
 ///
@@ -85,21 +92,26 @@ impl_cmov_for_generic_pod!(Bucket<V>; where V: Cmov + Pod);
 /// * Inv1 - There is an empty slot in the first S slots of the stash.
 /// * use "Circuit ORAM invariants"
 #[derive(Debug)]
-pub struct CircuitORAM<V: Cmov + Pod> {
-  /// Number of blocks, ilog2 of it is public via h
+pub struct CircuitORAM<V: Cmov + Pod, K: Cmov + Pod = DefaultKey> {
+  /// Number of leaves in the tree (stores up to `Z * max_n` blocks); `h = max_n.ilog2() + 1`
   pub max_n: usize,
   /// Height of the tree, public, single element tree has height 1, the depth of this element is 0
   pub h: usize,
   /// The stash: holds up to `S` blocks (path accesses operate directly in-place on `tree`).
-  pub stash: Vec<Block<V>>,
+  pub stash: Vec<Block<V, K>>,
   /// The tree
-  pub tree: HeapTree<Bucket<V>>,
+  pub tree: HeapTree<Bucket<V, K>>,
   /// Evict counter
   pub evict_counter: PositionType,
 }
 
 #[inline]
-fn read_and_remove_slice<V: Cmov + Pod>(arr: &mut [Block<V>], k: K, ret: &mut V, rv: &mut bool) {
+fn read_and_remove_slice<V: Cmov + Pod, K: Cmov + Pod + PartialEq>(
+  arr: &mut [Block<V, K>],
+  k: K,
+  ret: &mut V,
+  rv: &mut bool,
+) {
   for item in arr {
     let matched = (!item.is_empty()) & (item.key == k);
     debug_assert!((!matched) | (!*rv));
@@ -111,7 +123,11 @@ fn read_and_remove_slice<V: Cmov + Pod>(arr: &mut [Block<V>], k: K, ret: &mut V,
 }
 
 #[inline]
-fn remove_from_slice<V: Cmov + Pod>(arr: &mut [Block<V>], k: K, rv: &mut bool) {
+fn remove_from_slice<V: Cmov + Pod, K: Cmov + Pod + PartialEq>(
+  arr: &mut [Block<V, K>],
+  k: K,
+  rv: &mut bool,
+) {
   for item in arr {
     let matched = (!item.is_empty()) & (item.key == k);
     debug_assert!((!matched) | (!*rv));
@@ -125,7 +141,10 @@ fn remove_from_slice<V: Cmov + Pod>(arr: &mut [Block<V>], k: K, rv: &mut bool) {
 /// If the key is not in the array nothing happens.
 /// Expects the element to appear at most once in the array.
 #[inline]
-pub fn remove_element<V: Cmov + Pod>(arr: &mut [Block<V>], k: K) -> bool {
+pub fn remove_element<V: Cmov + Pod, K: Cmov + Pod + PartialEq>(
+  arr: &mut [Block<V, K>],
+  k: K,
+) -> bool {
   let mut rv = false;
   remove_from_slice(arr, k, &mut rv);
   rv
@@ -134,7 +153,10 @@ pub fn remove_element<V: Cmov + Pod>(arr: &mut [Block<V>], k: K) -> bool {
 /// Writes a block to an empty slot in an array.
 /// If there are no empty slots, nothing happens and returns false.
 #[inline]
-pub fn write_block_to_empty_slot<V: Cmov + Pod>(arr: &mut [Block<V>], val: &Block<V>) -> bool {
+pub fn write_block_to_empty_slot<V: Cmov + Pod, K: Cmov + Pod>(
+  arr: &mut [Block<V, K>],
+  val: &Block<V, K>,
+) -> bool {
   let mut rv = false;
 
   for item in arr {
@@ -173,7 +195,7 @@ const fn common_suffix_length(a: PositionType, b: PositionType) -> u32 {
   w.trailing_zeros()
 }
 
-impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
+impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<V, K> {
   /// Creates a new empty `CircuitORAM` instance with the given maximum number of blocks.
   ///
   /// # Arguments
@@ -184,52 +206,38 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
   ///
   /// # Preconditions
   /// * `0 < max_n < (2**33)`
+  // UNDONE(git-9): Fast external-memory initialization
   pub fn new(max_n: usize) -> Self {
-    // Eviction last level doesn't work for n=1 (due to last loop of evict function not checking if levels=1).
-    debug_assert!(max_n > 1);
+    debug_assert!(max_n > 0);
     debug_assert!(max_n <= u32::MAX as usize);
 
-    let max_n = max_n.next_power_of_two();
-    let h = max_n.ilog2() as usize + 1;
+    let num_leaves = max_n.div_ceil(Z).next_power_of_two().max(2);
+    let h = num_leaves.ilog2() as usize + 1;
     let tree = HeapTree::new(h);
-    let stash = vec![Block::<V>::default(); S];
+    let stash = vec![Block::<V, K>::default(); S];
 
-    Self { max_n, h, stash, tree, evict_counter: 0 }
+    Self { max_n: num_leaves, h, stash, tree, evict_counter: 0 }
   }
 
-  /// Creates a new `CircuitORAM` instance with the given maximum number of blocks, keys, values, and positions.
-  ///
-  /// # Arguments
-  /// * `max_n` - The maximum number of blocks in the ORAM.
-  /// * `keys` - A vector of keys for the blocks.
-  /// * `values` - A vector of values for the blocks.
-  /// * `positions` - A vector of positions for the blocks.
-  ///
-  /// # Returns
-  /// A new instance of `CircuitORAM`.
-  // UNDONE(git-9): Fast external-memory initialization
-  pub fn new_with_positions_and_values(
-    max_n: usize,
-    keys: &[K],
-    values: &[V],
-    positions: &[PositionType],
-  ) -> Self {
-    let mut oram = Self::new(max_n);
-    debug_assert!(keys.len() == values.len());
-    debug_assert!(keys.len() == positions.len());
-    debug_assert!(keys.len() <= max_n);
+  #[inline(always)]
+  const fn leaf_mask(&self) -> PositionType {
+    (self.max_n - 1) as PositionType
+  }
 
-    for (i, ((key, value), pos)) in keys.iter().zip(values.iter()).zip(positions.iter()).enumerate()
-    {
-      oram.write_or_insert(i as PositionType, *pos, *key, *value);
+  #[inline(always)]
+  fn prefetch_path(&self, pos: PositionType) {
+    #[cfg(target_arch = "x86_64")]
+    for depth in 14..self.h {
+      let ptr = (self.tree.get_path_at_depth(depth, pos) as *const Bucket<V, K>).cast::<i8>();
+      unsafe { core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr) };
     }
-    oram
   }
 
   /// Scans the stash and the tree path `pos` in-place, reading and removing `key` into `ret` if found.
   #[inline]
   fn read_and_remove_on_path(&mut self, pos: PositionType, key: K, ret: &mut V) -> bool {
     assume!(unsafe: self.stash.len() == S);
+    self.prefetch_path(pos);
     let mut rv = false;
     read_and_remove_slice(&mut self.stash, key, ret, &mut rv);
     for depth in 0..self.h {
@@ -243,6 +251,8 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
   #[inline]
   pub fn remove_element_on_path(&mut self, pos: PositionType, key: K) -> bool {
     assume!(unsafe: self.stash.len() == S);
+    let pos = pos & self.leaf_mask();
+    self.prefetch_path(pos);
     let mut rv = false;
     remove_from_slice(&mut self.stash, key, &mut rv);
     for depth in 0..self.h {
@@ -320,7 +330,7 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
 
     // 3) Third pass: Actually move the data (end of Alg 4 - EvictOnceFast in CircuitORAM paper).
     // Level 0: stash + root bucket.
-    let mut hold = Block::<V>::default();
+    let mut hold = Block::<V, K>::default();
     let move_l0 = target[0] != -1;
     for (idx, item) in self.stash.iter_mut().enumerate() {
       let read_and_remove_flag = (deepest_idx[0] == idx as i32) & move_l0;
@@ -418,12 +428,17 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
   /// # Behavior
   /// * If the element is not found, `ret` is not modified.
   pub fn read(&mut self, pos: PositionType, new_pos: PositionType, key: K, ret: &mut V) -> bool {
-    debug_assert!((pos as usize) < self.max_n);
-    debug_assert!((new_pos as usize) < self.max_n || new_pos == DUMMY_POS);
+    debug_assert!((pos as usize) < (self.max_n << 1));
+    debug_assert!((new_pos as usize) < (self.max_n << 1) || new_pos == DUMMY_POS);
     assume!(unsafe: self.stash.len() == S);
 
+    let mask = self.leaf_mask();
+    let pos = pos & mask;
+    let mut masked_new_pos = new_pos & mask;
+    masked_new_pos.cmov(&DUMMY_POS, new_pos == DUMMY_POS);
+
     let found = self.read_and_remove_on_path(pos, key, ret);
-    let mut to_write = Block { pos: new_pos, key, value: *ret };
+    let mut to_write = Block { pos: masked_new_pos, key, value: *ret };
     to_write.pos.cmov(&DUMMY_POS, !found);
     write_block_to_empty_slot(&mut self.stash, &to_write); // Succeeds due to Inv1.
 
@@ -447,17 +462,21 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
   /// * If the element is not found, no modifications are made to the logical ORAM state.
   /// * If the element is found, it is updated with the new value.
   pub fn write(&mut self, pos: PositionType, new_pos: PositionType, key: K, val: V) -> bool {
-    debug_assert!((pos as usize) < self.max_n);
+    debug_assert!((pos as usize) < (self.max_n << 1));
     // I am not handling DUMMY_POS here, because it seems to never be the case where this would be needed.
-    debug_assert!((new_pos as usize) < self.max_n);
+    debug_assert!(new_pos != DUMMY_POS && (new_pos as usize) < (self.max_n << 1));
     assume!(unsafe: self.stash.len() == S);
+
+    let mask = self.leaf_mask();
+    let pos = pos & mask;
+    let new_pos = new_pos & mask;
 
     let found = self.remove_element_on_path(pos, key);
 
     let mut target_pos = DUMMY_POS;
     target_pos.cmov(&new_pos, found);
 
-    write_block_to_empty_slot(&mut self.stash, &Block::<V> { pos: target_pos, key, value: val }); // Succeeds due to Inv1.
+    write_block_to_empty_slot(&mut self.stash, &Block { pos: target_pos, key, value: val }); // Succeeds due to Inv1.
 
     self.evict_once_fast(pos);
     self.perform_deterministic_evictions();
@@ -485,13 +504,18 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
     key: K,
     val: V,
   ) -> bool {
-    debug_assert!((pos as usize) < self.max_n);
-    debug_assert!((new_pos as usize) < self.max_n || new_pos == DUMMY_POS);
+    debug_assert!((pos as usize) < (self.max_n << 1));
+    debug_assert!((new_pos as usize) < (self.max_n << 1) || new_pos == DUMMY_POS);
     assume!(unsafe: self.stash.len() == S);
+
+    let mask = self.leaf_mask();
+    let pos = pos & mask;
+    let mut masked_new_pos = new_pos & mask;
+    masked_new_pos.cmov(&DUMMY_POS, new_pos == DUMMY_POS);
 
     let found = self.remove_element_on_path(pos, key);
 
-    write_block_to_empty_slot(&mut self.stash, &Block::<V> { pos: new_pos, key, value: val }); // Succeeds due to Inv1.
+    write_block_to_empty_slot(&mut self.stash, &Block { pos: masked_new_pos, key, value: val }); // Succeeds due to Inv1.
 
     self.evict_once_fast(pos);
     self.perform_deterministic_evictions();
@@ -520,17 +544,22 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
   where
     F: FnOnce(&mut V) -> (bool, T),
   {
-    debug_assert!((pos as usize) < self.max_n);
-    debug_assert!((new_pos as usize) < self.max_n || new_pos == DUMMY_POS);
+    debug_assert!((pos as usize) < (self.max_n << 1));
+    debug_assert!((new_pos as usize) < (self.max_n << 1) || new_pos == DUMMY_POS);
     assume!(unsafe: self.stash.len() == S);
+
+    let mask = self.leaf_mask();
+    let pos = pos & mask;
+    let mut masked_new_pos = new_pos & mask;
+    masked_new_pos.cmov(&DUMMY_POS, new_pos == DUMMY_POS);
 
     let mut val = V::default();
     let found = self.read_and_remove_on_path(pos, key, &mut val);
     let (keep, rv) = update_func(&mut val);
 
     let mut target_pos = DUMMY_POS;
-    target_pos.cmov(&new_pos, keep);
-    write_block_to_empty_slot(&mut self.stash, &Block::<V> { pos: target_pos, key, value: val }); // Succeeds due to Inv1.
+    target_pos.cmov(&masked_new_pos, keep);
+    write_block_to_empty_slot(&mut self.stash, &Block { pos: target_pos, key, value: val }); // Succeeds due to Inv1.
 
     self.evict_once_fast(pos);
     self.perform_deterministic_evictions();
@@ -691,22 +720,22 @@ mod tests {
       // oram.print_for_debug();
       if op == 0 {
         let mut v = 0;
-        let found = oram.read(pmap[key], new_pos, key as K, &mut v);
+        let found = oram.read(pmap[key], new_pos, key as u32, &mut v);
         assert_eq!(found, used[key]);
         if used[key] {
           assert_eq!(v, vals[key]);
         }
       } else if op == 1 {
-        let found = oram.write(pmap[key], new_pos, key as K, val);
+        let found = oram.write(pmap[key], new_pos, key as u32, val);
         assert_eq!(found, used[key]);
         vals[key] = val;
       } else if op == 2 {
-        let found = oram.write_or_insert(pmap[key], new_pos, key as K, val);
+        let found = oram.write_or_insert(pmap[key], new_pos, key as u32, val);
         assert_eq!(found, used[key]);
         used[key] = true;
         vals[key] = val;
       } else if op == 3 {
-        let found = oram.update(pmap[key], new_pos, key as K, |v| {
+        let found = oram.update(pmap[key], new_pos, key as u32, |v| {
           *v = val;
           (true, *v)
         });

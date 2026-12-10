@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use rand::{rng, Rng};
 use rostl_oram::{
   circuit_oram::CircuitORAM,
-  prelude::{PositionType, DUMMY_POS},
+  prelude::{DefaultKey, PositionType, DUMMY_POS},
 };
 use rostl_primitives::{
   cmov_body, cxchg_body, impl_cmov_for_generic_pod,
@@ -51,7 +51,7 @@ where
   /// Pushes a new element on the stack if `real` is true.
   /// If `real` is false, the element is not pushed and the stack size is not incremented.
   pub fn maybe_push(&mut self, real: bool, value: T) {
-    debug_assert!(!real || self.size < self.oram.max_n);
+    debug_assert!(!real || self.size < self.oram.max_n * rostl_oram::circuit_oram::Z);
     let mut rng = rng();
 
     let new_id = self.size + 1; // inv1
@@ -62,7 +62,7 @@ where
 
     let wv = StackElement { value, next: self.top };
 
-    let _found = self.oram.write_or_insert(read_pos, new_pos, new_id, wv);
+    let _found = self.oram.write_or_insert(read_pos, new_pos, new_id as DefaultKey, wv);
     debug_assert!(!_found);
 
     self.top.cmov(&new_pos, real); // if real, top is new_pos
@@ -76,7 +76,8 @@ where
   pub fn maybe_pop(&mut self, real: bool, out: &mut T) {
     debug_assert!(!real || self.size > 0);
 
-    let target_id = self.size; // inv1 - the position of the top of the stack is the size of the stack.
+    let mut target_id: DefaultKey = 0;
+    target_id.cmov(&(self.size as DefaultKey), real); // inv1 - real IDs are 1..=size; 0 is never present.
     let mut read_pos = rng().random_range(0..self.oram.max_n as PositionType);
     read_pos.cmov(&self.top, real);
     let mut new_pos = read_pos;
@@ -84,7 +85,7 @@ where
 
     let mut imse = StackElement::default();
 
-    self.oram.read(read_pos, read_pos, target_id, &mut imse);
+    self.oram.read(read_pos, new_pos, target_id, &mut imse);
 
     out.cmov(&imse.value, real);
     self.top.cmov(&imse.next, real);
@@ -131,6 +132,16 @@ mod tests {
     stack.maybe_pop(false, &mut out);
     assert_eq!(stack.len(), 0);
     assert_eq!(out, 123);
+
+    // Dummy pop on non-empty stack + > capacity cumulative push/pop cycles verify deletion.
+    for round in 0..40u32 {
+      stack.maybe_push(true, round + 1);
+      stack.maybe_pop(false, &mut out);
+      assert_eq!(out, if round == 0 { 123 } else { round });
+      stack.maybe_pop(true, &mut out);
+      assert_eq!(out, round + 1);
+      assert_eq!(stack.len(), 0);
+    }
   }
 
   // UNDONE(git-61): Benchmark Stack.

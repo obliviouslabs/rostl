@@ -198,7 +198,7 @@ where
       size: 0,
       _capacity: capacity,
       table_size,
-      table: MultiWayArray::new(table_size),
+      table: MultiWayArray::new_with_max_elements(table_size, (table_size * 3).div_ceil(2)),
       hash_builders: [RandomState::new(), RandomState::new()],
       insertion_queue: ShortQueue::new(),
       rng: ChaCha12Rng::from_os_rng(),
@@ -226,7 +226,7 @@ where
     // seq! does manual loop unrolling in rust. We need it to be able to use the constant INDEX in the hash_key function.
     seq!(INDEX in 0..2 {
       let hash = self.hash_key::<INDEX>(&key);
-      self.table.read(INDEX, hash, &mut tmp);
+      self.table.read_subarray(INDEX, hash, &mut tmp);
       let found_local = tmp.read_if_exists(key, ret);
       found |= found_local;
     });
@@ -255,7 +255,7 @@ where
 
       let hash = self.hash_key::<INDEX>(&element.key);
       let randidx = (self.rng.next_u32() as usize) & (BUCKET_SIZE - 1);
-      self.table.update(INDEX, hash, |bucket| {
+      self.table.update_subarray(INDEX, hash, |bucket| {
         let inserted = bucket.insert_or_evict(!done, randidx, element);
         done |= inserted;
         (!bucket.is_all_empty(), ())
@@ -308,7 +308,7 @@ where
     // seq! does manual loop unrolling in rust. We need it to be able to use the constant INDEX in the hash_key function.
     seq!(INDEX in 0..2 {
       let hash = self.hash_key::<INDEX>(&key);
-      self.table.update(INDEX, hash, |bucket| {
+      self.table.update_subarray(INDEX, hash, |bucket| {
         let choice = !updated;
         let updated_local = bucket.update_if_exists(choice, InlineElement { key, value });
         updated |= updated_local;
