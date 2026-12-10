@@ -4,7 +4,7 @@
 use assume::assume;
 use bytemuck::{Pod, Zeroable};
 use core::mem::size_of;
-use rand::{RngCore, SeedableRng};
+use rand::SeedableRng;
 use rand_chacha::ChaCha12Rng;
 use rostl_primitives::traits::Cmov;
 use rostl_primitives::utils::max;
@@ -14,7 +14,7 @@ use static_assertions::{const_assert, const_assert_eq};
 
 use crate::circuit_oram::CircuitORAM;
 use crate::linear_oram::{oblivious_read_update_index, LinearORAM};
-use crate::prelude::{DefaultKey, PositionType, DUMMY_POS};
+use crate::prelude::{sample_pos, DefaultKey, PositionType, DUMMY_POS};
 
 // UNDONE(git-25): Optimize these constants:
 #[cfg(not(test))]
@@ -65,8 +65,8 @@ pub struct RecursivePositionMap {
   recursive_orams: Vec<CircuitORAM<InternalNode>>,
   /// The number of positions in the ORAM
   pub n: usize,
-  /// Bitmask for valid ORAM leaf indices (`n.next_power_of_two() - 1`)
-  leaf_mask: PositionType,
+  /// Exclusive upper bound on valid ORAM leaf indices (`max_n`).
+  leaf_max: usize,
   /// The depth of the ORAM,
   /// i.e. the number of levels in the recursive ORAM
   h: usize, // public
@@ -81,7 +81,7 @@ impl RecursivePositionMap {
     Self::new_with_leaf_max(n, n)
   }
 
-  /// Creates a new `RecursivePositionMap` with `n` logical keys and leaf range `0..leaf_max.next_power_of_two()`.
+  /// Creates a new `RecursivePositionMap` with `n` logical keys and leaf range `0..leaf_max.max(2)`.
   pub fn new_with_leaf_max(n: usize, leaf_max: usize) -> Self {
     debug_assert!(n > 0);
     debug_assert!(leaf_max > 0);
@@ -106,9 +106,8 @@ impl RecursivePositionMap {
       data_maps.push(CircuitORAM::new(sz));
     }
 
-    let leaf_max = leaf_max.next_power_of_two().max(2);
-    let leaf_mask = (leaf_max - 1) as PositionType;
-    Self { linear_oram: first_level, recursive_orams: data_maps, n, leaf_mask, h, rng }
+    let leaf_max = leaf_max.max(2);
+    Self { linear_oram: first_level, recursive_orams: data_maps, n, leaf_max, h, rng }
   }
 
   /// Single-pass oblivious read-and-update of `self.linear_oram.data[bucket_idx].0[sub_idx]`.
@@ -156,14 +155,10 @@ impl RecursivePositionMap {
   /// The previous position of the key.
   pub fn access_position(&mut self, k: usize, new_pos: PositionType) -> PositionType {
     debug_assert!(k < self.n);
-    debug_assert!((new_pos as usize) <= self.leaf_mask as usize);
+    debug_assert!((new_pos as usize) < self.leaf_max);
 
-    let mut new_curr_pos: PositionType = if self.h == 0 {
-      new_pos
-    } else {
-      let mask0 = (self.recursive_orams[0].max_n - 1) as PositionType;
-      (self.rng.next_u32() as PositionType) & mask0
-    };
+    let mut new_curr_pos: PositionType =
+      if self.h == 0 { new_pos } else { sample_pos(&mut self.rng, self.recursive_orams[0].max_n) };
 
     let c0 = k >> (self.h * LEVELN_BITS);
     let mut ret = self.access_level0(c0 >> LEVELN_BITS, c0 & MASKN, new_curr_pos);
@@ -173,16 +168,14 @@ impl RecursivePositionMap {
       let curr_k = k >> (shift + LEVELN_BITS);
       let mask = (k >> shift) & MASKN;
 
-      let oram_mask = (self.recursive_orams[i].max_n - 1) as PositionType;
-      let rand_pos = (self.rng.next_u32() as PositionType) & oram_mask;
+      let rand_pos = sample_pos(&mut self.rng, self.recursive_orams[i].max_n);
       let mut pos = ret;
       pos.cmov(&rand_pos, pos == DUMMY_POS);
 
       let next_curr_pos = if i + 1 == self.h {
         new_pos
       } else {
-        let next_mask = (self.recursive_orams[i + 1].max_n - 1) as PositionType;
-        (self.rng.next_u32() as PositionType) & next_mask
+        sample_pos(&mut self.rng, self.recursive_orams[i + 1].max_n)
       };
 
       let (_found, nextpos) = self.recursive_orams[i].update(
@@ -199,7 +192,7 @@ impl RecursivePositionMap {
       ret = nextpos;
     }
 
-    let rand_leaf = (self.rng.next_u32() as PositionType) & self.leaf_mask;
+    let rand_leaf = sample_pos(&mut self.rng, self.leaf_max);
     ret.cmov(&rand_leaf, ret == DUMMY_POS);
     ret
   }
@@ -291,5 +284,27 @@ mod tests {
     let p2 = RecursivePositionMap::new(n2);
     assert_eq!(p2.h, 2);
     assert_eq!(p2.linear_oram.data.len(), n2.div_ceil(FAN_OUT * FAN_OUT * FAN_OUT));
+  }
+
+  #[test]
+  fn test_recursive_position_map_non_pow2_leaf_max() {
+    const N: usize = 300;
+    const LEAF_MAX: usize = 137;
+    let mut pos_map = RecursivePositionMap::new_with_leaf_max(N, LEAF_MAX);
+    let mut rng = rand::rng();
+    let mut pmap = [0 as PositionType; N];
+    let mut used = [false; N];
+
+    for _ in 0..1000 {
+      let k = rng.random_range(0..N);
+      let new_pos = rng.random_range(0..LEAF_MAX as PositionType);
+      let old_pos = pos_map.access_position(k, new_pos);
+      assert!((old_pos as usize) < LEAF_MAX);
+      if used[k] {
+        assert_eq!(old_pos, pmap[k]);
+      }
+      pmap[k] = new_pos;
+      used[k] = true;
+    }
   }
 }

@@ -6,12 +6,12 @@ use std::{array::from_fn, mem::ManuallyDrop};
 
 use assume::assume;
 use bytemuck::{Pod, Zeroable};
-use rand::{RngCore, SeedableRng};
+use rand::SeedableRng;
 use rand_chacha::ChaCha12Rng;
 use rostl_oram::{
   circuit_oram::CircuitORAM,
   linear_oram::{oblivious_read_index, oblivious_write_index},
-  prelude::{DefaultKey, PositionType, DUMMY_POS},
+  prelude::{sample_pos, DefaultKey, PositionType, DUMMY_POS},
   recursive_oram::RecursivePositionMap,
 };
 #[cfg(test)]
@@ -79,82 +79,78 @@ where
   }
 }
 
-#[inline(always)]
-fn sample_pos(rng: &mut ChaCha12Rng, max_n_pow2: usize) -> PositionType {
-  assume!(unsafe: max_n_pow2 > 0);
-  assume!(unsafe: max_n_pow2.is_power_of_two());
-  (rng.next_u32() as PositionType) & ((max_n_pow2 - 1) as PositionType)
-}
-
-/// Packs multiple small elements (`size_of::<T>() <= 32`) into a 64-byte leaf chunk, or stores one `T`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-union LeafChunk<T: Cmov + Pod> {
-  single: T,
-  chunk64: [u64; 8],
-}
-
-// Safety: `T: Pod` and `[u64; 8]: Pod`, and every `LeafChunk` is zero-initialized via `Self::zeroed()`.
-unsafe impl<T: Cmov + Pod> Zeroable for LeafChunk<T> {}
-unsafe impl<T: Cmov + Pod> Pod for LeafChunk<T> {}
-impl_cmov_for_generic_pod!(LeafChunk<T>; where T: Cmov + Pod);
-
-impl<T: Cmov + Pod> LeafChunk<T> {
-  const ELEMS: usize = {
-    let sz = core::mem::size_of::<T>();
-    if sz == 0 || sz > 32 {
-      1
-    } else {
-      64 / sz
-    }
-  };
-
-  #[inline(always)]
-  fn from_single(val: T) -> Self {
-    if core::mem::size_of::<T>() >= core::mem::size_of::<Self>() {
-      Self { single: val }
-    } else {
-      let mut chunk = Self::zeroed();
-      chunk.single = val;
-      chunk
-    }
+/// Number of elements of `T` packed per ORAM block (`> 32 B` elements are stored unpadded as `T`).
+const fn elems_per_chunk<T>() -> usize {
+  let sz = core::mem::size_of::<T>();
+  if sz == 0 || sz > 32 {
+    1
+  } else {
+    64 / sz
   }
+}
 
+/// Fixed 64-byte leaf chunk packing multiple small elements (`size_of::<T>() <= 32`) per ORAM block.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct PackedChunk<T: Cmov + Pod>([u64; 8], core::marker::PhantomData<T>);
+
+// Safety: `PackedChunk<T>` is `#[repr(C, align(8))]` over `[u64; 8]` plus zero-sized `PhantomData<T>`.
+unsafe impl<T: Cmov + Pod> Zeroable for PackedChunk<T> {}
+unsafe impl<T: Cmov + Pod> Pod for PackedChunk<T> {}
+impl_cmov_for_generic_pod!(PackedChunk<T>; where T: Cmov + Pod);
+
+impl<T: Cmov + Pod> PackedChunk<T> {
   #[inline(always)]
   fn as_slice(&self) -> &[T] {
-    let used = Self::ELEMS * core::mem::size_of::<T>();
-    bytemuck::cast_slice(&bytemuck::bytes_of(self)[..used])
+    let used = elems_per_chunk::<T>() * core::mem::size_of::<T>();
+    bytemuck::cast_slice(&bytemuck::bytes_of(&self.0)[..used])
   }
 
   #[inline(always)]
   fn as_slice_mut(&mut self) -> &mut [T] {
-    let used = Self::ELEMS * core::mem::size_of::<T>();
-    bytemuck::cast_slice_mut(&mut bytemuck::bytes_of_mut(self)[..used])
+    let used = elems_per_chunk::<T>() * core::mem::size_of::<T>();
+    bytemuck::cast_slice_mut(&mut bytemuck::bytes_of_mut(&mut self.0)[..used])
   }
 }
 
-impl<T: Cmov + Pod + Default> Default for LeafChunk<T> {
+impl<T: Cmov + Pod + Default> Default for PackedChunk<T> {
   #[inline]
   fn default() -> Self {
-    if Self::ELEMS == 1 {
-      Self::from_single(T::default())
+    let mut chunk = Self::zeroed();
+    chunk.as_slice_mut().fill_with(T::default);
+    chunk
+  }
+}
+
+impl<T: Cmov + Pod + std::fmt::Debug> std::fmt::Debug for PackedChunk<T> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    self.as_slice().fmt(f)
+  }
+}
+
+/// ORAM backing for `MultiWayArray`: unpadded `T` when `size_of::<T>() > 32`, or packed 64B chunks.
+#[derive(Debug)]
+enum OramData<T: Cmov + Pod> {
+  Single(CircuitORAM<T>),
+  Chunk64(CircuitORAM<PackedChunk<T>>),
+}
+
+impl<T: Cmov + Pod + Default + std::fmt::Debug> OramData<T> {
+  fn new(oram_chunks: usize) -> Self {
+    if elems_per_chunk::<T>() == 1 {
+      Self::Single(CircuitORAM::new(oram_chunks))
     } else {
-      let mut chunk = Self::zeroed();
-      for slot in chunk.as_slice_mut() {
-        *slot = T::default();
-      }
-      chunk
+      Self::Chunk64(CircuitORAM::new(oram_chunks))
     }
   }
 }
 
-impl<T: Cmov + Pod + std::fmt::Debug> std::fmt::Debug for LeafChunk<T> {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    if Self::ELEMS == 1 {
-      // Safety: single-element chunks always store a valid initialized `single: T`.
-      unsafe { self.single.fmt(f) }
-    } else {
-      self.as_slice().fmt(f)
+impl<T: Cmov + Pod> OramData<T> {
+  #[inline(always)]
+  const fn max_n(&self) -> usize {
+    match self {
+      Self::Single(oram) => oram.max_n,
+      Self::Chunk64(oram) => oram.max_n,
     }
   }
 }
@@ -351,7 +347,7 @@ where
   T: Cmov + Pod,
 {
   /// The actual data storage oram
-  data: CircuitORAM<LeafChunk<T>>,
+  data: OramData<T>,
   /// The position maps for each subarray
   pos_map: [RecursivePositionMap; W],
   /// Logical length of each subarray
@@ -381,11 +377,11 @@ where
     assume!(unsafe: W.is_power_of_two());
     assume!(unsafe: n > 0);
     assume!(unsafe: max_elements > 0);
-    let num_chunks = n.div_ceil(LeafChunk::<T>::ELEMS);
-    let oram_chunks = max_elements.div_ceil(LeafChunk::<T>::ELEMS).min(W * num_chunks);
+    let num_chunks = n.div_ceil(elems_per_chunk::<T>());
+    let oram_chunks = max_elements.div_ceil(elems_per_chunk::<T>()).min(W * num_chunks);
     debug_assert!(W * num_chunks <= DefaultKey::MAX as usize);
-    let data = CircuitORAM::new(oram_chunks);
-    let leaf_max = data.max_n;
+    let data = OramData::new(oram_chunks);
+    let leaf_max = data.max_n();
     Self {
       data,
       pos_map: from_fn(|_| RecursivePositionMap::new_with_leaf_max(num_chunks, leaf_max)),
@@ -395,49 +391,50 @@ where
   }
 
   #[inline(always)]
-  fn get_real_index(subarray: usize, chunk_idx: usize) -> DefaultKey {
+  fn step_pos(
+    &mut self,
+    subarray: usize,
+    chunk_idx: usize,
+  ) -> (PositionType, PositionType, DefaultKey) {
     debug_assert!(subarray < W, "Subarray index out of bounds");
-    ((chunk_idx << W.ilog2()) | subarray) as DefaultKey
-  }
-
-  #[inline]
-  fn read_chunk(&mut self, subarray: usize, chunk_idx: usize, chunk: &mut LeafChunk<T>) -> bool {
-    let new_pos = sample_pos(&mut self.rng, self.data.max_n);
+    let new_pos = sample_pos(&mut self.rng, self.data.max_n());
     let old_pos = self.pos_map[subarray].access_position(chunk_idx, new_pos);
-    let real_index = Self::get_real_index(subarray, chunk_idx);
-    self.data.read(old_pos, new_pos, real_index, chunk)
-  }
-
-  #[inline]
-  fn write_chunk(&mut self, subarray: usize, chunk_idx: usize, chunk: LeafChunk<T>, keep: bool) {
-    let new_pos = sample_pos(&mut self.rng, self.data.max_n);
-    let old_pos = self.pos_map[subarray].access_position(chunk_idx, new_pos);
-    let real_index = Self::get_real_index(subarray, chunk_idx);
-    let mut target_pos = DUMMY_POS;
-    target_pos.cmov(&new_pos, keep);
-    self.data.write_or_insert(old_pos, target_pos, real_index, chunk);
+    let key = ((chunk_idx << W.ilog2()) | subarray) as DefaultKey;
+    (old_pos, new_pos, key)
   }
 
   /// Resizes each subarray to have `n` elements.
   pub fn resize(&mut self, n: usize) {
     let copy_len = self.n.min(n);
     let mut new_array = Self::new(n);
-    let chunk_len = LeafChunk::<T>::ELEMS;
-    let full_chunks = copy_len / chunk_len;
+    let chunk_len = elems_per_chunk::<T>();
+    let num_copy_chunks = copy_len.div_ceil(chunk_len);
     let rem = copy_len % chunk_len;
     for w in 0..W {
-      for chunk_idx in 0..full_chunks {
-        let mut chunk = LeafChunk::<T>::default();
-        let found = self.read_chunk(w, chunk_idx, &mut chunk);
-        new_array.write_chunk(w, chunk_idx, chunk, found);
-      }
-      if chunk_len > 1 && rem > 0 {
-        let mut chunk = LeafChunk::<T>::default();
-        let found = self.read_chunk(w, full_chunks, &mut chunk);
-        for slot in &mut chunk.as_slice_mut()[rem..] {
-          *slot = T::default();
+      for chunk_idx in 0..num_copy_chunks {
+        let (old_pos, new_pos, key) = self.step_pos(w, chunk_idx);
+        let (dst_old, mut dst_new, dst_key) = new_array.step_pos(w, chunk_idx);
+        let is_tail = rem > 0 && chunk_idx + 1 == num_copy_chunks;
+        match (&mut self.data, &mut new_array.data) {
+          (OramData::Single(src), OramData::Single(dst)) => {
+            assume!(unsafe: chunk_len == 1);
+            let mut elem = T::default();
+            let found = src.read(old_pos, new_pos, key, &mut elem);
+            dst_new.cmov(&DUMMY_POS, !found);
+            dst.write_or_insert(dst_old, dst_new, dst_key, elem);
+          }
+          (OramData::Chunk64(src), OramData::Chunk64(dst)) => {
+            assume!(unsafe: chunk_len > 1);
+            let mut chunk = PackedChunk::<T>::default();
+            let found = src.read(old_pos, new_pos, key, &mut chunk);
+            if is_tail {
+              chunk.as_slice_mut()[rem..].fill_with(T::default);
+            }
+            dst_new.cmov(&DUMMY_POS, !found);
+            dst.write_or_insert(dst_old, dst_new, dst_key, chunk);
+          }
+          _ => unreachable!(),
         }
-        new_array.write_chunk(w, full_chunks, chunk, found);
       }
     }
     // UNDONE(git-57): Is this 0 cost in rust? MultiWayArray is noncopy, so I would expect move semantics here, but double check
@@ -446,36 +443,42 @@ where
 
   /// Reads from the subarray and index
   pub fn read_subarray(&mut self, subarray: usize, index: usize, out: &mut T) {
-    debug_assert!(subarray < W, "Subarray index out of bounds");
     debug_assert!(index < self.n, "Index out of bounds");
-    let chunk_len = LeafChunk::<T>::ELEMS;
-    let mut chunk = LeafChunk::<T>::default();
-    let _ = self.read_chunk(subarray, index / chunk_len, &mut chunk);
-    if chunk_len == 1 {
-      // Safety: single-element chunks always store `single: T`.
-      *out = unsafe { chunk.single };
-    } else {
-      oblivious_read_index(chunk.as_slice(), index % chunk_len, out);
+    let chunk_len = elems_per_chunk::<T>();
+    let (old_pos, new_pos, key) = self.step_pos(subarray, index / chunk_len);
+    match &mut self.data {
+      OramData::Single(oram) => {
+        assume!(unsafe: chunk_len == 1);
+        *out = T::default();
+        let _ = oram.read(old_pos, new_pos, key, out);
+      }
+      OramData::Chunk64(oram) => {
+        assume!(unsafe: chunk_len > 1);
+        let mut chunk = PackedChunk::<T>::default();
+        let _ = oram.read(old_pos, new_pos, key, &mut chunk);
+        oblivious_read_index(chunk.as_slice(), index % chunk_len, out);
+      }
     }
   }
 
   /// Writes to the subarray and index
   pub fn write_subarray(&mut self, subarray: usize, index: usize, value: T) {
-    debug_assert!(subarray < W, "Subarray index out of bounds");
     debug_assert!(index < self.n, "Index out of bounds");
-    let chunk_len = LeafChunk::<T>::ELEMS;
-    let chunk_idx = index / chunk_len;
-    if chunk_len == 1 {
-      self.write_chunk(subarray, chunk_idx, LeafChunk::from_single(value), true);
-    } else {
-      let sub_idx = index % chunk_len;
-      let new_pos = sample_pos(&mut self.rng, self.data.max_n);
-      let old_pos = self.pos_map[subarray].access_position(chunk_idx, new_pos);
-      let real_index = Self::get_real_index(subarray, chunk_idx);
-      self.data.update(old_pos, new_pos, real_index, |chunk| {
-        oblivious_write_index(chunk.as_slice_mut(), sub_idx, value);
-        (true, ())
-      });
+    let chunk_len = elems_per_chunk::<T>();
+    let (old_pos, new_pos, key) = self.step_pos(subarray, index / chunk_len);
+    match &mut self.data {
+      OramData::Single(oram) => {
+        assume!(unsafe: chunk_len == 1);
+        oram.write_or_insert(old_pos, new_pos, key, value);
+      }
+      OramData::Chunk64(oram) => {
+        assume!(unsafe: chunk_len > 1);
+        let sub_idx = index % chunk_len;
+        oram.update(old_pos, new_pos, key, |chunk| {
+          oblivious_write_index(chunk.as_slice_mut(), sub_idx, value);
+          (true, ())
+        });
+      }
     }
   }
 
@@ -490,28 +493,26 @@ where
   where
     F: FnOnce(&mut T) -> (bool, R),
   {
-    debug_assert!(subarray < W, "Subarray index out of bounds");
     debug_assert!(index < self.n, "Index out of bounds");
-    let chunk_len = LeafChunk::<T>::ELEMS;
-    let chunk_idx = index / chunk_len;
-    let new_pos = sample_pos(&mut self.rng, self.data.max_n);
-    let old_pos = self.pos_map[subarray].access_position(chunk_idx, new_pos);
-    let real_index = Self::get_real_index(subarray, chunk_idx);
-    if chunk_len == 1 {
-      self.data.update(old_pos, new_pos, real_index, |chunk| {
-        // Safety: single-element chunks always store `single: T`.
-        update_func(unsafe { &mut chunk.single })
-      })
-    } else {
-      let sub_idx = index % chunk_len;
-      self.data.update(old_pos, new_pos, real_index, |chunk| {
-        let mut elem = T::default();
-        oblivious_read_index(chunk.as_slice(), sub_idx, &mut elem);
-        let (keep, r) = update_func(&mut elem);
-        elem.cmov(&T::default(), !keep);
-        oblivious_write_index(chunk.as_slice_mut(), sub_idx, elem);
-        (true, r)
-      })
+    let chunk_len = elems_per_chunk::<T>();
+    let (old_pos, new_pos, key) = self.step_pos(subarray, index / chunk_len);
+    match &mut self.data {
+      OramData::Single(oram) => {
+        assume!(unsafe: chunk_len == 1);
+        oram.update(old_pos, new_pos, key, update_func)
+      }
+      OramData::Chunk64(oram) => {
+        assume!(unsafe: chunk_len > 1);
+        let sub_idx = index % chunk_len;
+        oram.update(old_pos, new_pos, key, |chunk| {
+          let mut elem = T::default();
+          oblivious_read_index(chunk.as_slice(), sub_idx, &mut elem);
+          let (keep, r) = update_func(&mut elem);
+          elem.cmov(&T::default(), !keep);
+          oblivious_write_index(chunk.as_slice_mut(), sub_idx, elem);
+          (true, r)
+        })
+      }
     }
   }
 }
@@ -800,5 +801,23 @@ mod tests {
     assert_eq!(got.0, [17, 17, 17, 99, 17, 17, 17]);
     big.read(25, &mut got);
     assert_eq!(got.0, [0; 7]);
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Zeroable, Pod)]
+    struct NonZeroDefault(u64);
+    impl Default for NonZeroDefault {
+      fn default() -> Self {
+        Self(777)
+      }
+    }
+    impl_cmov_for_pod!(NonZeroDefault);
+
+    let mut nz = DynamicArray::<NonZeroDefault>::new(12);
+    nz.write(2, NonZeroDefault(42));
+    let mut nz_out = NonZeroDefault(0);
+    nz.read(2, &mut nz_out);
+    assert_eq!(nz_out, NonZeroDefault(42));
+    nz.read(3, &mut nz_out);
+    assert_eq!(nz_out, NonZeroDefault(777));
   }
 }

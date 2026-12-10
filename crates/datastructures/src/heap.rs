@@ -58,7 +58,7 @@ where
   pub fn new(n: usize) -> Self {
     let data = CircuitORAM::new(n);
     let default_value = Block::<HeapElement<V>>::default();
-    let metadata = HeapTree::new_with(data.h, default_value);
+    let metadata = HeapTree::with_leaves_with(data.max_n, default_value);
     Self { data, metadata, max_size: n, timestamp: 0 }
   }
 
@@ -114,7 +114,8 @@ where
     let mut curr_min = Block::<HeapElement<V>>::default();
     curr_min.value.key = usize::MAX;
 
-    for depth in (0..data.h).rev() {
+    let plen = data.tree.path_len(pos);
+    for depth in (0..plen).rev() {
       let bucket = data.tree.get_path_at_depth(depth, pos);
       for elem in &bucket.0 {
         #[allow(clippy::needless_bitwise_bool)]
@@ -122,7 +123,7 @@ where
         curr_min.cmov(elem, should_mov);
       }
 
-      if depth + 1 != metadata.height {
+      if depth + 1 < plen {
         let sibling = metadata.get_sibling(depth + 1, pos);
 
         #[allow(clippy::needless_bitwise_bool)]
@@ -303,5 +304,22 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn test_non_pow2_heap() {
+    let mut heap = Heap::new(10);
+    for i in (1..=10).rev() {
+      heap.insert(i * 3, i as u64);
+    }
+    let mut prev = 0;
+    for _ in 0..10 {
+      let min_elem = heap.find_min();
+      assert!(!min_elem.is_empty());
+      assert!(min_elem.value.key >= prev);
+      prev = min_elem.value.key;
+      heap.extract_min();
+    }
+    assert!(heap.find_min().is_empty());
   }
 }

@@ -297,9 +297,9 @@ impl<S: 'static> Worker<S> {
     let join_handle = thread::Builder::new()
       .name(format!("worker-{pid}"))
       .spawn(move || {
-        startup_barrier.wait();
         let mut state = init(pid);
         drop(init);
+        startup_barrier.wait();
 
         while let Ok(cmd) = rx.recv() {
           match cmd {

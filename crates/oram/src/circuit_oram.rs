@@ -90,10 +90,11 @@ impl_cmov_for_generic_pod!(Bucket<V, K>; where V: Cmov + Pod, K: Cmov + Pod);
 ///
 /// # External Invariants
 /// * Inv1 - There is an empty slot in the first S slots of the stash.
+/// * `h >= 2` and `h <= MAX_HEIGHT`, matching `tree.height`.
 /// * use "Circuit ORAM invariants"
 #[derive(Debug)]
 pub struct CircuitORAM<V: Cmov + Pod, K: Cmov + Pod = DefaultKey> {
-  /// Number of leaves in the tree (stores up to `Z * max_n` blocks); `h = max_n.ilog2() + 1`
+  /// Number of leaves in the tree (stores up to `Z * max_n` blocks; `2 * max_n - 1` buckets).
   pub max_n: usize,
   /// Height of the tree, public, single element tree has height 1, the depth of this element is 0
   pub h: usize,
@@ -211,25 +212,51 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     debug_assert!(max_n > 0);
     debug_assert!(max_n <= u32::MAX as usize);
 
-    let num_leaves = max_n.div_ceil(Z).next_power_of_two().max(2);
-    let h = num_leaves.ilog2() as usize + 1;
-    let tree = HeapTree::new(h);
+    let num_leaves = max_n.div_ceil(Z).max(2);
+    let tree = HeapTree::with_leaves(num_leaves);
+    let h = tree.height;
+    assume!(unsafe: (2..=MAX_HEIGHT).contains(&h));
     let stash = vec![Block::<V, K>::default(); S];
 
     Self { max_n: num_leaves, h, stash, tree, evict_counter: 0 }
   }
 
+  /// Returns the number of tree buckets along `pos`, enforcing the `h >= 2` invariant.
   #[inline(always)]
-  const fn leaf_mask(&self) -> PositionType {
-    (self.max_n - 1) as PositionType
+  const fn path_len(&self, pos: PositionType) -> usize {
+    assume!(unsafe: self.h >= 2 && self.h <= MAX_HEIGHT && self.tree.height == self.h);
+    self.tree.path_len(pos)
+  }
+
+  /// Maps a block position in `0..(2 * max_n)` into a leaf index in `0..max_n`.
+  #[inline(always)]
+  fn wrap_pos(&self, mut pos: PositionType) -> PositionType {
+    assume!(unsafe: (pos as usize) < (self.max_n << 1));
+    let m = self.max_n as PositionType;
+    pos.cmov(&pos.wrapping_sub(m), pos >= m);
+    pos
+  }
+
+  /// Maps a block position in `0..(2 * max_n)` into `0..max_n`, leaving `DUMMY_POS` unchanged.
+  #[inline(always)]
+  fn wrap_pos_or_dummy(&self, pos: PositionType) -> PositionType {
+    assume!(unsafe: pos == DUMMY_POS || (pos as usize) < (self.max_n << 1));
+    let m = self.max_n as PositionType;
+    let mut wrapped = pos;
+    wrapped.cmov(&pos.wrapping_sub(m), pos >= m);
+    wrapped.cmov(&DUMMY_POS, pos == DUMMY_POS);
+    wrapped
   }
 
   #[inline(always)]
   fn prefetch_path(&self, pos: PositionType) {
     #[cfg(target_arch = "x86_64")]
-    for depth in 14..self.h {
-      let ptr = (self.tree.get_path_at_depth(depth, pos) as *const Bucket<V, K>).cast::<i8>();
-      unsafe { core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr) };
+    {
+      let plen = self.path_len(pos);
+      for depth in 14..plen {
+        let ptr = (self.tree.get_path_at_depth(depth, pos) as *const Bucket<V, K>).cast::<i8>();
+        unsafe { core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr) };
+      }
     }
   }
 
@@ -237,12 +264,27 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
   #[inline]
   fn read_and_remove_on_path(&mut self, pos: PositionType, key: K, ret: &mut V) -> bool {
     assume!(unsafe: self.stash.len() == S);
+    let plen = self.path_len(pos);
     self.prefetch_path(pos);
     let mut rv = false;
     read_and_remove_slice(&mut self.stash, key, ret, &mut rv);
-    for depth in 0..self.h {
+    for depth in 0..plen {
       let bucket = self.tree.get_path_at_depth_mut(depth, pos);
       read_and_remove_slice(&mut bucket.0, key, ret, &mut rv);
+    }
+    rv
+  }
+
+  #[inline]
+  fn remove_on_wrapped_path(&mut self, pos: PositionType, key: K) -> bool {
+    assume!(unsafe: self.stash.len() == S);
+    let plen = self.path_len(pos);
+    self.prefetch_path(pos);
+    let mut rv = false;
+    remove_from_slice(&mut self.stash, key, &mut rv);
+    for depth in 0..plen {
+      let bucket = self.tree.get_path_at_depth_mut(depth, pos);
+      remove_from_slice(&mut bucket.0, key, &mut rv);
     }
     rv
   }
@@ -250,16 +292,8 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
   /// Scans the stash and the tree path `pos` in-place, removing `key` if found.
   #[inline]
   pub fn remove_element_on_path(&mut self, pos: PositionType, key: K) -> bool {
-    assume!(unsafe: self.stash.len() == S);
-    let pos = pos & self.leaf_mask();
-    self.prefetch_path(pos);
-    let mut rv = false;
-    remove_from_slice(&mut self.stash, key, &mut rv);
-    for depth in 0..self.h {
-      let bucket = self.tree.get_path_at_depth_mut(depth, pos);
-      remove_from_slice(&mut bucket.0, key, &mut rv);
-    }
-    rv
+    let pos = self.wrap_pos(pos);
+    self.remove_on_wrapped_path(pos, key)
   }
 
   /// Alg. 4 - EvictOnceFast(path) in `CircuitORAM` paper, operating in-place on `stash` and `tree`.
@@ -267,7 +301,8 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     // UNDONE(git-10): Investigate using u8 and/or bitwise operations here instead of u32/bool cmov's
     // UNDONE(git-11): This only supports h <= 33 (32-bit PositionType). Is it enough?
     //
-    assume!(unsafe: self.h >= 2 && self.h <= MAX_HEIGHT);
+    let plen = self.path_len(pos);
+    assume!(unsafe: (2..=MAX_HEIGHT).contains(&plen));
     assume!(unsafe: self.stash.len() == S);
     let mut deepest: [i32; MAX_HEIGHT] = [-1; MAX_HEIGHT];
     let mut deepest_idx: [i32; MAX_HEIGHT] = [0; MAX_HEIGHT];
@@ -294,8 +329,8 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     }
     src.cmov(&0, dst != -1);
 
-    // Remaining levels 1..h (depth indices in `tree`, slot indices 0..Z within bucket).
-    for i in 1..self.h {
+    // Remaining levels 1..plen (depth indices in `tree`, slot indices 0..Z within bucket).
+    for i in 1..plen {
       deepest[i].cmov(&src, dst >= i as i32);
       let mut bucket_deepest_level: i32 = -1;
       let bucket = &self.tree.get_path_at_depth(i, pos).0;
@@ -317,7 +352,7 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     // 2) Second pass: (Alg 3 - PrepareTarget in CircuitORAM paper).
     src = -1;
     dst = -1;
-    for i in (1..self.h).rev() {
+    for i in (1..plen).rev() {
       let is_src = (i as i32) == src;
       target[i].cmov(&dst, is_src);
       src.cmov(&-1, is_src);
@@ -345,7 +380,7 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     let mut dst = target[0];
 
     // Remaining levels except the last.
-    for i in 1..(self.h - 1) {
+    for i in 1..(plen - 1) {
       let has_target_flag = target[i] != -1;
       let place_dummy_flag = (i as i32 == dst) & (!has_target_flag);
       let bucket = &mut self.tree.get_path_at_depth_mut(i, pos).0;
@@ -378,9 +413,9 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     }
 
     // last level (this should not be called if h=1, but we just assert h>1)
-    let place_dummy_flag = ((self.h - 1) as i32) == dst;
+    let place_dummy_flag = ((plen - 1) as i32) == dst;
     let mut written = false;
-    let last_bucket = &mut self.tree.get_path_at_depth_mut(self.h - 1, pos).0;
+    let last_bucket = &mut self.tree.get_path_at_depth_mut(plen - 1, pos).0;
     for item in last_bucket.iter_mut() {
       let write_flag = item.is_empty() & place_dummy_flag & (!written);
       written |= write_flag;
@@ -393,13 +428,15 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
   /// * restores Inv1.
   fn perform_deterministic_evictions(&mut self) {
     // Empirically we found out this strategy works if reading and fetching a path is cheap
-    let mask = self.max_n as PositionType - 1;
+    let max_n = self.max_n as PositionType;
     for _ in 0..EVICTIONS_PER_OP {
       // let evict_pos = reverse_bits(self.evict_counter, self.h - 1);
       let evict_pos = self.evict_counter;
       debug_assert!((evict_pos as usize) < self.max_n);
       self.evict_once_fast(evict_pos);
-      self.evict_counter = (self.evict_counter + 1) & mask;
+      let mut next = evict_pos + 1;
+      next.cmov(&0, next >= max_n);
+      self.evict_counter = next;
     }
     // UNDONE(git-12): Otherwise, if fetching a path is expensive, we should increase the stash size and do two evictions on the same path. (so read and write are only called once)
 
@@ -432,10 +469,8 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     debug_assert!((new_pos as usize) < (self.max_n << 1) || new_pos == DUMMY_POS);
     assume!(unsafe: self.stash.len() == S);
 
-    let mask = self.leaf_mask();
-    let pos = pos & mask;
-    let mut masked_new_pos = new_pos & mask;
-    masked_new_pos.cmov(&DUMMY_POS, new_pos == DUMMY_POS);
+    let pos = self.wrap_pos(pos);
+    let masked_new_pos = self.wrap_pos_or_dummy(new_pos);
 
     let found = self.read_and_remove_on_path(pos, key, ret);
     let mut to_write = Block { pos: masked_new_pos, key, value: *ret };
@@ -467,11 +502,10 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     debug_assert!(new_pos != DUMMY_POS && (new_pos as usize) < (self.max_n << 1));
     assume!(unsafe: self.stash.len() == S);
 
-    let mask = self.leaf_mask();
-    let pos = pos & mask;
-    let new_pos = new_pos & mask;
+    let pos = self.wrap_pos(pos);
+    let new_pos = self.wrap_pos(new_pos);
 
-    let found = self.remove_element_on_path(pos, key);
+    let found = self.remove_on_wrapped_path(pos, key);
 
     let mut target_pos = DUMMY_POS;
     target_pos.cmov(&new_pos, found);
@@ -508,12 +542,10 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     debug_assert!((new_pos as usize) < (self.max_n << 1) || new_pos == DUMMY_POS);
     assume!(unsafe: self.stash.len() == S);
 
-    let mask = self.leaf_mask();
-    let pos = pos & mask;
-    let mut masked_new_pos = new_pos & mask;
-    masked_new_pos.cmov(&DUMMY_POS, new_pos == DUMMY_POS);
+    let pos = self.wrap_pos(pos);
+    let masked_new_pos = self.wrap_pos_or_dummy(new_pos);
 
-    let found = self.remove_element_on_path(pos, key);
+    let found = self.remove_on_wrapped_path(pos, key);
 
     write_block_to_empty_slot(&mut self.stash, &Block { pos: masked_new_pos, key, value: val }); // Succeeds due to Inv1.
 
@@ -548,10 +580,8 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     debug_assert!((new_pos as usize) < (self.max_n << 1) || new_pos == DUMMY_POS);
     assume!(unsafe: self.stash.len() == S);
 
-    let mask = self.leaf_mask();
-    let pos = pos & mask;
-    let mut masked_new_pos = new_pos & mask;
-    masked_new_pos.cmov(&DUMMY_POS, new_pos == DUMMY_POS);
+    let pos = self.wrap_pos(pos);
+    let masked_new_pos = self.wrap_pos_or_dummy(new_pos);
 
     let mut val = V::default();
     let found = self.read_and_remove_on_path(pos, key, &mut val);
@@ -575,13 +605,10 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
       print!("Level {i}: ");
       for j in 0..(1 << i) {
         let w_j = reverse_bits(j, i);
-        print!(
-          "{:?} ",
-          self.tree.get_path_at_depth(
-            i,
-            reverse_bits(w_j * (1 << (self.h - 1 - i)), self.h - 1) as PositionType
-          )
-        );
+        let path = reverse_bits(w_j * (1 << (self.h - 1 - i)), self.h - 1) as PositionType;
+        if i < self.tree.path_len(path) {
+          print!("{:?} ", self.tree.get_path_at_depth(i, path));
+        }
       }
       println!();
     }
@@ -784,8 +811,13 @@ mod tests {
 
   #[test]
   fn test_circuitoram_repetitive() {
+    test_circuitoram_repetitive_generic::<6>();
     test_circuitoram_repetitive_generic::<8>();
+    test_circuitoram_repetitive_generic::<10>();
+    test_circuitoram_repetitive_generic::<13>();
     test_circuitoram_repetitive_generic::<16>();
+    test_circuitoram_repetitive_generic::<100>();
+    test_circuitoram_repetitive_generic::<1000>();
     test_circuitoram_repetitive_generic::<1024>();
   }
 
