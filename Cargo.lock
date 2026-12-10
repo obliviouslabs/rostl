@@ -505,6 +505,7 @@ name = "rostl-datastructures"
 version = "0.1.0-alpha9"
 dependencies = [
  "ahash",
+ "assume",
  "bytemuck",
  "criterion",
  "rand",
@@ -520,6 +521,7 @@ dependencies = [
 name = "rostl-oram"
 version = "0.1.0-alpha9"
 dependencies = [
+ "assume",
  "bytemuck",
  "criterion",
  "rand",

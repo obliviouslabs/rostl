@@ -27,10 +27,9 @@ impl _Cmovbase for [u8; 64] {
   #[inline]
   fn cxchg_base(&mut self, other: &mut Self, choice: bool) {
     // Compute blend_mask in branchless fashion:
-    // In the reference: blend_mask = (__mmask8)(!cond) - 1;
-    // When choice is true: !choice is false (0), 0 - 1 yields 0xFF.
-    // When choice is false: !choice is true (1), 1 - 1 yields 0.
-    let lane_mask: i32 = -(choice as i32);
+    // When choice is true: -(1) yields -1 (0xFFFFFFFF in each 32-bit lane).
+    // When choice is false: -(0) yields 0.
+    let lane_mask: i32 = 0i32.wrapping_sub(choice as i32);
     unsafe {
       // Create a 512-bit vector with each 32-bit lane filled with mask.
       let mask_vec = _mm512_set1_epi32(lane_mask);
@@ -77,6 +76,36 @@ impl _Cmovbase for [u8; 32] {
       let new_vec2 = _mm256_xor_si256(vec2, diff_masked);
       _mm256_storeu_si256(self.as_mut_ptr() as *mut __m256i, new_vec1);
       _mm256_storeu_si256(other.as_mut_ptr() as *mut __m256i, new_vec2);
+    }
+  }
+}
+
+#[cfg(target_feature = "sse2")]
+impl _Cmovbase for [u8; 16] {
+  #[inline]
+  fn cmov_base(&mut self, other: &Self, choice: bool) {
+    let mask_val = 0u64.wrapping_sub(choice as u64);
+    unsafe {
+      let mask = _mm_set1_epi64x(mask_val as i64);
+      let src_vec = _mm_loadu_si128(other.as_ptr() as *const __m128i);
+      let dest_vec = _mm_loadu_si128(self.as_ptr() as *const __m128i);
+      let blended = _mm_or_si128(_mm_and_si128(mask, src_vec), _mm_andnot_si128(mask, dest_vec));
+      _mm_storeu_si128(self.as_mut_ptr() as *mut __m128i, blended);
+    }
+  }
+
+  #[inline]
+  fn cxchg_base(&mut self, other: &mut Self, choice: bool) {
+    unsafe {
+      let mask = _mm_set1_epi64x(0i64.wrapping_sub(choice as i64));
+      let vec1 = _mm_loadu_si128(self.as_ptr() as *const __m128i);
+      let vec2 = _mm_loadu_si128(other.as_ptr() as *const __m128i);
+      let diff = _mm_xor_si128(vec1, vec2);
+      let diff_masked = _mm_and_si128(diff, mask);
+      let new_vec1 = _mm_xor_si128(vec1, diff_masked);
+      let new_vec2 = _mm_xor_si128(vec2, diff_masked);
+      _mm_storeu_si128(self.as_mut_ptr() as *mut __m128i, new_vec1);
+      _mm_storeu_si128(other.as_mut_ptr() as *mut __m128i, new_vec2);
     }
   }
 }

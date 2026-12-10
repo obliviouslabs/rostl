@@ -89,9 +89,17 @@ pub fn oblivious_write_index<T: Cmov, U: Borrow<T>>(data: &mut [T], index: usize
 #[inline]
 pub fn oblivious_memcpy<T: Cmov + Copy>(dst: &mut [T], src: &[T], src_offset: usize) {
   let len = dst.len();
-  for (i, item) in src.iter().enumerate() {
-    let choice = (i >= src_offset) && (i < src_offset + len);
-    dst[i % len].cmov(item, choice);
+  if len == 0 {
+    return;
+  }
+  for (block_idx, chunk) in src.chunks(len).enumerate() {
+    let base_i = block_idx * len;
+    for (k, (d, item)) in dst.iter_mut().zip(chunk.iter()).enumerate() {
+      let i = base_i + k;
+      #[allow(clippy::needless_bitwise_bool)]
+      let choice = (i >= src_offset) & (i.wrapping_sub(src_offset) < len);
+      d.cmov(item, choice);
+    }
   }
   let mut shift_amount = src_offset % len;
   shift_amount.cmov(&0, src_offset >= src.len());
@@ -109,17 +117,12 @@ where
   ///linear scan the entire array, move the element out when index matches
   pub fn read(&self, index: K, ret: &mut T) {
     debug_assert!(index < self.data.len());
-    for i in 0..self.data.len() {
-      let choice = i == index;
-      ret.cmov(&self.data[i], choice);
-    }
+    oblivious_read_index(&self.data, index, ret);
   }
   ///linear scan the entire array, write to the index if the index matches
   pub fn write(&mut self, index: K, value: T) {
-    for i in 0..self.data.len() {
-      let choice = i == index;
-      self.data[i].cmov(&value, choice);
-    }
+    debug_assert!(index < self.data.len());
+    oblivious_write_index(&mut self.data, index, value);
   }
 
   ///linear scan the entire array, read the element out when index matches, write to the index if the index matches
@@ -187,6 +190,16 @@ mod tests {
     assert_eq!(dst[..2], vec![9, 10]);
     oblivious_memcpy(&mut dst, &src, 9);
     assert_eq!(dst[..1], vec![10]);
+    let snapshot = dst.clone();
     oblivious_memcpy(&mut dst, &src, 10);
+    assert_eq!(dst, snapshot);
+    oblivious_memcpy(&mut dst, &src, usize::MAX);
+    assert_eq!(dst, snapshot);
+
+    let mut dst1 = vec![0u8; 1];
+    oblivious_memcpy(&mut dst1, &src, 4);
+    assert_eq!(dst1, vec![5]);
+    oblivious_memcpy(&mut dst1, &src, usize::MAX);
+    assert_eq!(dst1, vec![5]);
   }
 }

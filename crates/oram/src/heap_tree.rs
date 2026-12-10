@@ -7,6 +7,7 @@
 //! Path:          0         2    1       3
 
 use crate::prelude::PositionType;
+use assume::assume;
 
 /// Represents a heap tree structure.
 #[derive(Debug)]
@@ -23,7 +24,8 @@ where
 {
   /// Initialized a new heap tree with a certain height
   pub fn new(height: usize) -> Self {
-    let tree = vec![T::default(); 2usize.pow(height as u32) - 1];
+    assert!(height > 0 && height < usize::BITS as usize);
+    let tree = vec![T::default(); (1usize << height) - 1];
     Self { tree, height }
   }
 }
@@ -34,7 +36,8 @@ where
 {
   /// Initialized a new heap tree with a certain height and a default value
   pub fn new_with(height: usize, default: T) -> Self {
-    let tree = vec![default; 2usize.pow(height as u32) - 1];
+    assert!(height > 0 && height < usize::BITS as usize);
+    let tree = vec![default; (1usize << height) - 1];
     Self { tree, height }
   }
 }
@@ -54,7 +57,7 @@ impl<T> HeapTree<T> {
   #[inline]
   pub fn get_path_at_depth(&self, depth: usize, path: PositionType) -> &T {
     let index = self.get_index(depth, path);
-    // UNDONE(git-10): Make sure this doesn't have bounds checking and is safe
+    assume!(unsafe: index < self.tree.len());
     &self.tree[index]
   }
 
@@ -63,8 +66,7 @@ impl<T> HeapTree<T> {
   #[inline]
   pub fn get_path_at_depth_mut(&mut self, depth: usize, path: PositionType) -> &mut T {
     let index = self.get_index(depth, path);
-
-    // UNDONE(git-10): Make sure this doesn't have bounds checking and is safe
+    assume!(unsafe: index < self.tree.len());
     &mut self.tree[index]
   }
 

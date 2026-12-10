@@ -2,7 +2,7 @@
 use bytemuck::{Pod, Zeroable};
 use rand::{rng, Rng};
 use rostl_oram::{
-  circuit_oram::{remove_element, write_block_to_empty_slot, Block, CircuitORAM, S, Z},
+  circuit_oram::{write_block_to_empty_slot, Block, CircuitORAM, S},
   heap_tree::HeapTree,
   prelude::{PositionType, K},
 };
@@ -79,9 +79,7 @@ where
   }
 
   fn evict(&mut self, pos: PositionType) {
-    self.data.read_path_and_get_nodes(pos);
     self.data.evict_once_fast(pos);
-    self.data.write_back_path(pos);
   }
 
   /// Prints the heap for debugging purposes.
@@ -108,35 +106,31 @@ where
 
   // Updates the metadata for the minimum element along a path `pos`.
   // # Preconditions:
-  // * The path is already loaded into the stash.
   // * All the metadata except for this path is correct.
   fn update_min(&mut self, pos: PositionType) {
     let data = &self.data;
-    let mut h_index = self.metadata.height;
     let metadata = &mut self.metadata;
 
     let mut curr_min = Block::<HeapElement<V>>::default();
     curr_min.value.key = K::MAX;
 
-    for elems in data.stash[S..(S + self.data.h * Z)].chunks(2).rev() {
-      for elem in elems {
+    for depth in (0..data.h).rev() {
+      let bucket = data.tree.get_path_at_depth(depth, pos);
+      for elem in &bucket.0 {
         #[allow(clippy::needless_bitwise_bool)]
         let should_mov = (!elem.is_empty()) & (elem.value.key < curr_min.value.key);
         curr_min.cmov(elem, should_mov);
       }
 
-      if h_index != metadata.height {
-        #[allow(clippy::needless_bitwise_bool)]
-        let sibling = metadata.get_sibling(h_index, pos);
+      if depth + 1 != metadata.height {
+        let sibling = metadata.get_sibling(depth + 1, pos);
 
         #[allow(clippy::needless_bitwise_bool)]
         let should_mov = (!sibling.is_empty()) & (sibling.value.key < curr_min.value.key);
         curr_min.cmov(sibling, should_mov);
       }
 
-      *metadata.get_path_at_depth_mut(h_index - 1, pos) = curr_min;
-
-      h_index -= 1;
+      *metadata.get_path_at_depth_mut(depth, pos) = curr_min;
     }
   }
 
@@ -168,10 +162,8 @@ where
   /// # Behavior
   /// * If the element is not in the heap, nothing happens.
   pub fn delete(&mut self, pos: PositionType, timestamp: K) {
-    self.data.read_path_and_get_nodes(pos);
-    remove_element(&mut self.data.stash, timestamp);
+    self.data.remove_element_on_path(pos, timestamp);
     self.data.evict_once_fast(pos);
-    self.data.write_back_path(pos);
     self.update_min(pos);
 
     let pos_to_evict = rng().random_range(0..self.data.max_n as PositionType);

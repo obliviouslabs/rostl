@@ -4,8 +4,9 @@
 
 use std::{array::from_fn, mem::ManuallyDrop};
 
+use assume::assume;
 use bytemuck::Pod;
-use rand::{Rng, SeedableRng};
+use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha12Rng;
 use rostl_oram::{
   circuit_oram::CircuitORAM,
@@ -70,9 +71,10 @@ where
 }
 
 #[inline(always)]
-fn sample_pos(rng: &mut ChaCha12Rng, len: usize) -> PositionType {
-  debug_assert!(len > 0);
-  rng.random_range(0..len as PositionType)
+fn sample_pos(rng: &mut ChaCha12Rng, max_n_pow2: usize) -> PositionType {
+  assume!(unsafe: max_n_pow2 > 0);
+  assume!(unsafe: max_n_pow2.is_power_of_two());
+  (rng.next_u32() as PositionType) & ((max_n_pow2 - 1) as PositionType)
 }
 
 /// A fixed-size oblivious array, optimal for large sizes.
@@ -105,14 +107,14 @@ where
 
   /// Reads from the index
   pub fn read(&mut self, index: usize, out: &mut T) {
-    let new_pos = sample_pos(&mut self.rng, N);
+    let new_pos = sample_pos(&mut self.rng, self.data.max_n);
     let old_pos = self.pos_map.access_position(index, new_pos);
     self.data.read(old_pos, new_pos, index, out);
   }
 
   /// Writes to the index
   pub fn write(&mut self, index: usize, value: T) {
-    let new_pos = sample_pos(&mut self.rng, N);
+    let new_pos = sample_pos(&mut self.rng, self.data.max_n);
     let old_pos = self.pos_map.access_position(index, new_pos);
     self.data.write_or_insert(old_pos, new_pos, index, value);
   }
@@ -314,27 +316,25 @@ where
 
   /// Reads from the index
   pub fn read(&mut self, index: usize, out: &mut T) {
-    let n = self.len();
-    let new_pos = sample_pos(&mut self.rng, n);
+    let new_pos = sample_pos(&mut self.rng, self.data.max_n);
     let old_pos = self.pos_map.access_position(index, new_pos);
     self.data.read(old_pos, new_pos, index, out);
   }
 
   /// Writes to the index
   pub fn write(&mut self, index: usize, value: T) {
-    let n = self.len();
-    let new_pos = sample_pos(&mut self.rng, n);
+    let new_pos = sample_pos(&mut self.rng, self.data.max_n);
     let old_pos = self.pos_map.access_position(index, new_pos);
     self.data.write_or_insert(old_pos, new_pos, index, value);
   }
 
-  /// Updates the value at the index using the update function.
+  /// Updates the value at the index using `update_func`, which returns `(keep, output)`.
+  /// If `keep` is false, the entry is dropped from the underlying ORAM.
   pub fn update<R, F>(&mut self, index: usize, update_func: F) -> (bool, R)
   where
-    F: FnOnce(&mut T) -> R,
+    F: FnOnce(&mut T) -> (bool, R),
   {
-    let n = self.len();
-    let new_pos = sample_pos(&mut self.rng, n);
+    let new_pos = sample_pos(&mut self.rng, self.data.max_n);
     let old_pos = self.pos_map.access_position(index, new_pos);
     self.data.update(old_pos, new_pos, index, update_func)
   }
@@ -385,8 +385,7 @@ where
 
   /// Reads from the subarray and index
   pub fn read(&mut self, subarray: usize, index: usize, out: &mut T) {
-    let n = self.len();
-    let new_pos = sample_pos(&mut self.rng, n);
+    let new_pos = sample_pos(&mut self.rng, self.data.max_n);
     let old_pos = self.pos_map[subarray].access_position(index, new_pos);
     let real_index = self.get_real_index(subarray, index);
     self.data.read(old_pos, new_pos, real_index, out);
@@ -394,20 +393,19 @@ where
 
   /// Writes to the subarray and index
   pub fn write(&mut self, subarray: usize, index: usize, value: T) {
-    let n = self.len();
-    let new_pos = sample_pos(&mut self.rng, n);
+    let new_pos = sample_pos(&mut self.rng, self.data.max_n);
     let old_pos = self.pos_map[subarray].access_position(index, new_pos);
     let real_index = self.get_real_index(subarray, index);
     self.data.write_or_insert(old_pos, new_pos, real_index, value);
   }
 
-  /// Updates the value at the subarray and index using the update function.
+  /// Updates the value at the subarray and index using `update_func`, which returns `(keep, output)`.
+  /// If `keep` is false, the entry is dropped from the underlying ORAM.
   pub fn update<R, F>(&mut self, subarray: usize, index: usize, update_func: F) -> (bool, R)
   where
-    F: FnOnce(&mut T) -> R,
+    F: FnOnce(&mut T) -> (bool, R),
   {
-    let n = self.len();
-    let new_pos = sample_pos(&mut self.rng, n);
+    let new_pos = sample_pos(&mut self.rng, self.data.max_n);
     let old_pos = self.pos_map[subarray].access_position(index, new_pos);
     let real_index = self.get_real_index(subarray, index);
     self.data.update(old_pos, new_pos, real_index, update_func)

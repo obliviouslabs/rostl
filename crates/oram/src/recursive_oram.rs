@@ -3,7 +3,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use core::mem::size_of;
-use rand::{Rng, RngCore, SeedableRng};
+use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha12Rng;
 use rostl_primitives::traits::Cmov;
 use rostl_primitives::utils::{max, min};
@@ -17,7 +17,7 @@ use crate::prelude::{PositionType, DUMMY_POS, K};
 
 // UNDONE(git-25): Optimize these constants:
 #[cfg(not(test))]
-const LEVEL_0_BUCKETS: usize = 128;
+const LEVEL_0_BUCKETS: usize = 256;
 #[cfg(not(test))]
 const FAN_OUT: usize = max(2, 64 / size_of::<PositionType>());
 
@@ -28,8 +28,6 @@ const LEVEL_0_BUCKETS: usize = 8;
 const FAN_OUT: usize = max(2, 32 / size_of::<PositionType>());
 
 const LINEAR_MAP_SIZE: usize = LEVEL_0_BUCKETS * FAN_OUT;
-// const LINEAR_MAP_SIZE: usize = 4; // For debug
-// const FAN_OUT: usize = 4; // For debug
 
 const_assert!(LINEAR_MAP_SIZE.is_power_of_two());
 const LEVEL0_BITS: usize = LINEAR_MAP_SIZE.ilog2() as usize;
@@ -39,9 +37,12 @@ const_assert!(FAN_OUT.is_power_of_two());
 const LEVELN_BITS: usize = FAN_OUT.ilog2() as usize;
 const MASKN: usize = FAN_OUT - 1;
 
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, Zeroable, Pod)]
+#[cfg_attr(not(test), repr(C, align(64)))]
+#[cfg_attr(test, repr(C, align(32)))]
+#[derive(Debug, Clone, Copy, Zeroable)]
 struct InternalNode([PositionType; FAN_OUT]);
+unsafe impl Pod for InternalNode {}
+const_assert!(size_of::<InternalNode>() == FAN_OUT * size_of::<PositionType>());
 impl_cmov_for_pod!(InternalNode);
 
 impl Default for InternalNode {
@@ -62,6 +63,8 @@ pub struct RecursivePositionMap {
   recursive_orams: Vec<CircuitORAM<InternalNode>>,
   /// The number of positions in the ORAM
   pub n: usize,
+  /// Bitmask for valid ORAM leaf indices (`n.next_power_of_two() - 1`)
+  leaf_mask: PositionType,
   /// The depth of the ORAM,
   /// i.e. the number of levels in the recursive ORAM
   h: usize, // public
@@ -72,14 +75,13 @@ pub struct RecursivePositionMap {
 impl RecursivePositionMap {
   /// Creates a new `RecursivePositionMap` with the given size `n`.
   // UNDONE(git-9): Fast external-memory initialization
-  // UNDONE(git-19): Optimize this function
   pub fn new(n: usize) -> Self {
     debug_assert!(n > 0);
-    let mut h: usize;
-    let mut rng = ChaCha12Rng::from_os_rng();
+    let rng = ChaCha12Rng::from_os_rng();
     let l0_buckets = min(n.div_ceil(FAN_OUT), LEVEL_0_BUCKETS);
 
-    let mut first_level: LinearORAM<InternalNode> = if n <= LINEAR_MAP_SIZE {
+    let mut h: usize;
+    let first_level: LinearORAM<InternalNode> = if n <= LINEAR_MAP_SIZE {
       h = 0;
       LinearORAM::new(l0_buckets)
     } else {
@@ -98,95 +100,61 @@ impl RecursivePositionMap {
       curr *= FAN_OUT;
     }
 
-    // UNDONE(git-19): Optimize this (make it cache efficient)
-    let max_out_pos: PositionType = min(curr, n) as PositionType;
-    let mut positions_maps_for_level: Vec<PositionType> =
-      (0..curr).map(|_| rng.random_range(0..max_out_pos)).collect();
-    for i in (0..h).rev() {
-      curr /= FAN_OUT;
-      let keys = (0..curr).map(|i| i as K).collect::<Vec<K>>();
-      let mut values = vec![InternalNode::default(); curr];
-
-      for j in 0..curr {
-        for k in 0..FAN_OUT {
-          values[j].0[k] = positions_maps_for_level[j * FAN_OUT + k];
-        }
-      }
-      positions_maps_for_level =
-        (0..curr as PositionType).map(|_| rng.random_range(0..curr as PositionType)).collect();
-      data_maps[i] =
-        CircuitORAM::new_with_positions_and_values(curr, &keys, &values, &positions_maps_for_level);
-    }
-
-    // Write the first level, bucket by bucket:
-    //
-    for i in 0..l0_buckets {
-      let mut inner = InternalNode::default();
-      for j in 0..FAN_OUT {
-        let pos = i * FAN_OUT + j;
-        if pos >= curr {
-          break;
-        }
-        inner.0[j] = positions_maps_for_level[pos];
-      }
-      first_level.data[i] = inner;
-    }
-
-    Self { linear_oram: first_level, recursive_orams: data_maps, n, h, rng }
+    let leaf_max = n.next_power_of_two().max(2);
+    let leaf_mask = (leaf_max - 1) as PositionType;
+    Self { linear_oram: first_level, recursive_orams: data_maps, n, leaf_mask, h, rng }
   }
 
   /// Accesses the position of a key `k` and updates it to `new_pos`.
   ///
   /// # Arguments
-  ///
-  /// * `k` - The key whose position is to be accessed.
-  /// * `new_pos` - The new position to update the key to.
+  /// * `k` - The key to access.
+  /// * `new_pos` - The new position to update.
   ///
   /// # Returns
-  ///
   /// The previous position of the key.
   pub fn access_position(&mut self, k: K, new_pos: PositionType) -> PositionType {
-    debug_assert!(new_pos < self.n as PositionType);
-    let mut ret: PositionType = PositionType::default();
+    debug_assert!((new_pos as usize) <= self.leaf_mask as usize);
     let mut k = k;
-    let mut curr_max_pos = 1;
-    let mask0 = k & MASK0;
-    let mut curr_k = mask0;
+    let mut curr_max_pos = 1usize;
+    let mut curr_k = k & MASK0;
     k >>= LEVEL0_BITS;
     curr_max_pos <<= LEVEL0_BITS;
 
     let mut new_curr_pos: PositionType = if self.h == 0 {
       new_pos
     } else {
-      (self.rng.next_u32() as PositionType) & (curr_max_pos - 1)
+      (self.rng.next_u32() as PositionType) & ((curr_max_pos - 1) as PositionType)
     };
 
     let level0_bucket_idx = curr_k >> LEVELN_BITS;
     let mut level0_bucket = InternalNode::default();
+    let mut ret = DUMMY_POS;
     self.linear_oram.read(level0_bucket_idx, &mut level0_bucket);
     oblivious_read_update_index(&mut level0_bucket.0, curr_k & MASKN, &mut ret, new_curr_pos);
     self.linear_oram.write(level0_bucket_idx, level0_bucket);
 
-    // let mut pos = self.linear_oram.access_position(k, new_pos);
     for i in 0..self.h {
       let mask = k & MASKN;
       k >>= LEVELN_BITS;
-      curr_max_pos <<= LEVELN_BITS;
 
-      let pos = ret;
+      let rand_pos = (self.rng.next_u32() as PositionType) & ((curr_max_pos - 1) as PositionType);
+      let mut pos = ret;
+      pos.cmov(&rand_pos, pos == DUMMY_POS);
+
+      curr_max_pos <<= LEVELN_BITS;
       let next_curr_pos = if self.h == i + 1 {
         new_pos
       } else {
-        (self.rng.next_u32() as PositionType) & (curr_max_pos - 1)
+        (self.rng.next_u32() as PositionType) & ((curr_max_pos - 1) as PositionType)
       };
 
       let (_found, nextpos) =
         self.recursive_orams[i].update(pos, new_curr_pos, curr_k, |node: &mut InternalNode| {
           let mut ret = DUMMY_POS;
           oblivious_read_update_index(&mut node.0, mask, &mut ret, next_curr_pos);
-          ret
+          (true, ret)
         });
-      debug_assert!(_found);
       new_curr_pos = next_curr_pos;
 
       ret = nextpos;
@@ -194,6 +162,8 @@ impl RecursivePositionMap {
       curr_k |= mask;
     }
 
+    let rand_leaf = (self.rng.next_u32() as PositionType) & self.leaf_mask;
+    ret.cmov(&rand_leaf, ret == DUMMY_POS);
     ret
   }
 
@@ -211,6 +181,7 @@ impl RecursivePositionMap {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use rand::Rng;
 
   #[test]
   fn test_recursive_position_map_small() {

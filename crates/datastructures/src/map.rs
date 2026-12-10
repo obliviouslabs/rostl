@@ -1,12 +1,13 @@
 //! Implements map related data structures.
 
 use ahash::RandomState;
+use assume::assume;
 use bytemuck::{Pod, Zeroable};
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha12Rng;
 use rostl_primitives::{
   cmov_body, cxchg_body, impl_cmov_for_generic_pod,
-  traits::{_Cmovbase, Cmov},
+  traits::{_Cmovbase, cswap, Cmov},
 };
 
 use seq_macro::seq;
@@ -21,6 +22,9 @@ const DEAMORTIZED_INSERTIONS: usize = 2;
 // Number of elements in each map bucket.
 const BUCKET_SIZE: usize = 4;
 const_assert!(BUCKET_SIZE.is_power_of_two());
+// Total cuckoo hash load factor (0.45 = 9/20) across the two tables of `BUCKET_SIZE` slots.
+const LOAD_FACTOR_NUM: usize = 9;
+const LOAD_FACTOR_DEN: usize = 20;
 
 use std::hash::Hash;
 
@@ -68,8 +72,19 @@ where
   K: OHash,
   V: Cmov + Pod,
 {
+  #[inline]
   const fn is_empty(&self, i: usize) -> bool {
     !self.is_valid[i]
+  }
+
+  /// Returns `true` if all slots in the bucket are empty.
+  #[inline]
+  fn is_all_empty(&self) -> bool {
+    let mut any = false;
+    for i in 0..BUCKET_SIZE {
+      any |= self.is_valid[i];
+    }
+    !any
   }
 
   /// Replaces the value of a Key, if:
@@ -84,48 +99,67 @@ where
       #[allow(clippy::needless_bitwise_bool)]
       let choice = real & !self.is_empty(i) & (self.elements[i].key == element.key);
       self.elements[i].value.cmov(&element.value, choice);
-      updated.cmov(&true, choice);
+      updated |= choice;
     }
     updated
   }
 
+  /// Reads the value of `key` into `ret` if a valid slot matches `key`.
+  /// # Returns
+  /// * `true` - if a matching valid element was found
+  /// * `false` - otherwise
   fn read_if_exists(&self, key: K, ret: &mut V) -> bool {
     let mut found = false;
     for i in 0..BUCKET_SIZE {
       #[allow(clippy::needless_bitwise_bool)]
       let choice = !self.is_empty(i) & (self.elements[i].key == key);
       ret.cmov(&self.elements[i].value, choice);
-      found.cmov(&true, choice);
+      found |= choice;
     }
     found
   }
 
-  /// Insert an element into the bucket uf it has an empty slot, otherwise does nothing.
+  /// Inserts `element` into the first empty slot if available, or evicts slot `randidx` into
+  /// `element` using a uniform constant-time scan when `real == true`.
+  /// When `real == false`, leaves the bucket unchanged and returns `true`.
   /// # Preconditions
-  /// * real ==> The same key isn't in the bucket.
+  /// * `randidx < BUCKET_SIZE`
   /// # Returns
-  /// * `true` - if the element was inserted or if `real == false`
-  /// * `false` - otherwise
-  fn insert_if_available(&mut self, real: bool, element: InlineElement<K, V>) -> bool {
-    let mut inserted = !real;
-    for i in 0..BUCKET_SIZE {
-      let choice = !inserted & self.is_empty(i);
-      self.is_valid[i].cmov(&true, choice);
-      self.elements[i].cmov(&element, choice);
-      inserted.cmov(&true, choice);
+  /// * `true` - if inserted into an empty slot (or `real == false`)
+  /// * `false` - if an element was evicted from `randidx`
+  #[inline]
+  fn insert_or_evict(
+    &mut self,
+    real: bool,
+    randidx: usize,
+    element: &mut InlineElement<K, V>,
+  ) -> bool {
+    assume!(unsafe: randidx < BUCKET_SIZE);
+    let mut has_empty = false;
+    let mut target_idx = randidx;
+    for i in (0..BUCKET_SIZE).rev() {
+      let empty = self.is_empty(i);
+      has_empty |= empty;
+      target_idx.cmov(&i, empty);
     }
-    inserted
+    for i in 0..BUCKET_SIZE {
+      #[allow(clippy::needless_bitwise_bool)]
+      let hit = real & (i == target_idx);
+      self.is_valid[i].cmov(&true, hit);
+      cswap(&mut self.elements[i], element, hit);
+    }
+    !real | has_empty
   }
 }
 
 /// An unsorted map that is oblivious to the access pattern.
-/// The map uses cuckoo hashing with size-2 buckets, two tables and a deamortization queue.
+/// The map uses cuckoo hashing with `BUCKET_SIZE` (4) elements per bucket, two tables, and a deamortization queue.
 /// `INSERTION_QUEUE_MAX_SIZE` is the maximum size of the deamortization queue.
 /// `DEAMORTIZED_INSERTIONS` is the number of deamortized insertions to perform per insert call.
 /// # Invariants
 /// * A key appears at most once in a valid element in between the two tables and the insertion queue.
 /// * The two tables have the same capacity.
-/// * The two tables have a different hash functions (different keys on the keyed hash function).
+/// * The two tables have different hash functions (different keys on the keyed hash function).
 #[derive(Debug)]
 pub struct UnsortedMap<K, V>
 where
@@ -153,12 +187,13 @@ where
   K: OHash + Default + std::fmt::Debug,
   V: Cmov + Pod + Default + std::fmt::Debug,
 {
-  /// Creates a new `UnsortedMap` with the given capacity `n`.
+  /// Creates a new `UnsortedMap` with the given capacity `capacity`.
   pub fn new(capacity: usize) -> Self {
     debug_assert!(capacity > 0);
-    // For load factor of 0.8: cap / (0.8 * BUCKET_SIZE) = cap * 5 / (4 * BUCKET_SIZE)
-    // For load factor of 0.9: cap / (0.9 * BUCKET_SIZE) = cap * 10 / (9 * BUCKET_SIZE)
-    let table_size = (capacity * 10).div_ceil(9 * BUCKET_SIZE).max(2);
+    // For total load factor 0.45 (9/20) across 2 tables * BUCKET_SIZE slots:
+    // table_size = ceil(capacity / (0.45 * 2 * BUCKET_SIZE))
+    let table_size =
+      (capacity * LOAD_FACTOR_DEN).div_ceil(LOAD_FACTOR_NUM * 2 * BUCKET_SIZE).max(2);
     Self {
       size: 0,
       _capacity: capacity,
@@ -172,7 +207,8 @@ where
 
   #[inline(always)]
   fn hash_key<const TABLE: usize>(&self, key: &K) -> usize {
-    (self.hash_builders[TABLE].hash_one(key) % self.table_size as u64) as usize
+    let h = self.hash_builders[TABLE].hash_one(key);
+    (((h as u128) * (self.table_size as u128)) >> 64) as usize
   }
 
   /// Tries to get a value from the map.
@@ -192,16 +228,15 @@ where
       let hash = self.hash_key::<INDEX>(&key);
       self.table.read(INDEX, hash, &mut tmp);
       let found_local = tmp.read_if_exists(key, ret);
-      found.cmov(&true, found_local);
+      found |= found_local;
     });
 
     // Tries to get the element from the deamortization queue:
-    for i in 0..INSERTION_QUEUE_MAX_SIZE {
-      let element = self.insertion_queue.elements.data[i];
+    for element in &self.insertion_queue.elements.data {
       #[allow(clippy::needless_bitwise_bool)]
       let found_local = !element.is_empty() & (element.value.key == key);
       ret.cmov(&element.value.value, found_local);
-      found.cmov(&true, found_local);
+      found |= found_local;
     }
 
     found
@@ -219,12 +254,11 @@ where
       const INDEX: usize = 1 - INDEX_REV;
 
       let hash = self.hash_key::<INDEX>(&element.key);
+      let randidx = (self.rng.next_u32() as usize) & (BUCKET_SIZE - 1);
       self.table.update(INDEX, hash, |bucket| {
-        let choice = !done;
-        let inserted = bucket.insert_if_available(choice, *element);
-        done.cmov(&true, inserted);
-        let randidx = (self.rng.next_u32() as usize) & (BUCKET_SIZE - 1);
-        bucket.elements[randidx].cxchg(element, !done);
+        let inserted = bucket.insert_or_evict(!done, randidx, element);
+        done |= inserted;
+        (!bucket.is_all_empty(), ())
       });
     }});
     done
@@ -243,15 +277,11 @@ where
     }
   }
 
-  /// Inserts an elementn into the map. If the insertion doesn't finish, the removed element is inserted into the insertion queue.
+  /// Inserts an element into the map. If the insertion doesn't finish, the removed element is inserted into the insertion queue.
   /// # Preconditions
   /// * The key is not in the map already.
   pub fn insert(&mut self, key: K, value: V) {
-    // UNDONE(git-32): Recover in case the insertion queue is full.
-    assert!(self.insertion_queue.size < INSERTION_QUEUE_MAX_SIZE);
-    self.insertion_queue.maybe_push(true, InlineElement { key, value });
-    self.deamortize_insertion_queue();
-    self.size.cmov(&(self.size + 1), true);
+    self.insert_cond(key, value, true);
   }
 
   /// Conditionally inserts an element into the map obliviously. If the insertion doesn't finish, the removed element is inserted into the insertion queue.
@@ -271,8 +301,6 @@ where
   /// Updates a value that is already in the map.
   /// # Preconditions
   /// * The key is in the map.
-  /// # Returns
-  /// * `true` if the value was updated
   pub fn write(&mut self, key: K, value: V) {
     let mut updated = false;
 
@@ -283,17 +311,17 @@ where
       self.table.update(INDEX, hash, |bucket| {
         let choice = !updated;
         let updated_local = bucket.update_if_exists(choice, InlineElement { key, value });
-        updated.cmov(&true, updated_local);
+        updated |= updated_local;
+        (!bucket.is_all_empty(), ())
       });
     });
 
     // Tries to get the element from the deamortization queue:
-    for i in 0..INSERTION_QUEUE_MAX_SIZE {
-      let element = &mut self.insertion_queue.elements.data[i];
+    for element in &mut self.insertion_queue.elements.data {
       #[allow(clippy::needless_bitwise_bool)]
       let choice = !updated & !element.is_empty() & (element.value.key == key);
       element.value.value.cmov(&value, choice);
-      updated.cmov(&true, choice);
+      updated |= choice;
     }
 
     assert!(updated);
@@ -397,6 +425,52 @@ mod tests {
     test_map_subtypes::<i32, i32>();
     test_map_subtypes::<i64, i64>();
     test_map_subtypes::<i128, i128>();
+  }
+
+  #[test]
+  fn test_full_map_power_of_two_buckets() {
+    const CAP: usize = 920;
+    let mut map: UnsortedMap<u32, u32> = UnsortedMap::new(CAP);
+    assert_eq!(map.table_size, 256);
+    for i in 0..CAP as u32 {
+      map.insert(i, i * 5 + 1);
+    }
+    for i in 0..2000u32 {
+      let k = (i * 37) % (CAP as u32);
+      let mut val = 0;
+      assert!(map.get(k, &mut val));
+      assert_eq!(val, k * 5 + 1);
+      map.insert_cond(10_000 + i, i, false);
+    }
+    for i in 0..CAP as u32 {
+      map.write(i, i * 11);
+      let mut val = 0;
+      assert!(map.get(i, &mut val));
+      assert_eq!(val, i * 11);
+    }
+  }
+
+  #[test]
+  fn test_large_value_evictions() {
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Zeroable, Pod)]
+    struct Val56([u64; 7]);
+    rostl_primitives::impl_cmov_for_pod!(Val56);
+
+    const CAP: usize = 256;
+    let mut map: UnsortedMap<u64, Val56> = UnsortedMap::new(CAP);
+    for i in 0..CAP as u64 {
+      map.insert(i, Val56([i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6]));
+    }
+    for i in 0..CAP as u64 {
+      let mut out = Val56::default();
+      assert!(map.get(i, &mut out));
+      assert_eq!(out, Val56([i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6]));
+      let updated = Val56([i * 2; 7]);
+      map.write(i, updated);
+      assert!(map.get(i, &mut out));
+      assert_eq!(out, updated);
+    }
   }
 
   // UNDONE(git-34): Add further tests for the map.

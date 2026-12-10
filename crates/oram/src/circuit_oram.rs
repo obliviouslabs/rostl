@@ -3,6 +3,7 @@
 #![allow(clippy::needless_bitwise_bool)]
 
 // UNDONE(git-8): This is needed to enforce the bitwise operations to not short circuit. Investigate if we should be using helper functions instead.
+use assume::assume;
 use bytemuck::{Pod, Zeroable};
 use rostl_primitives::{
   cmov_body, cxchg_body, impl_cmov_for_generic_pod,
@@ -17,6 +18,8 @@ pub const Z: usize = 2;
 /// Initial stash size
 pub const S: usize = 20;
 const EVICTIONS_PER_OP: usize = 2; // Evictions per operations
+/// Maximum supported ORAM tree height (`PositionType` is 32-bit, so `max_n <= 2^32`, `h <= 33`).
+const MAX_HEIGHT: usize = 33;
 
 /// A block in the ORAM tree
 /// # Invariants
@@ -70,39 +73,11 @@ impl<V: Cmov + Pod> Block<V> {
 /// A bucket in the ORAM tree
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, Zeroable)]
-pub struct Bucket<V>([Block<V>; Z])
+pub struct Bucket<V>(pub [Block<V>; Z])
 where
   V: Cmov + Pod;
 unsafe impl<V: Cmov + Pod> Pod for Bucket<V> {}
 impl_cmov_for_generic_pod!(Bucket<V>; where V: Cmov + Pod);
-
-impl<V: Cmov + Pod> HeapTree<Bucket<V>> {
-  /// Reads all the blocks in a path from the ORAM tree into an array in order:
-  /// [Bucket0 (Root): [Block0, Block1], Bucket1 (Level1): [Block2, Block3], ...]
-  #[inline]
-  pub fn read_path(&mut self, path: PositionType, out: &mut [Block<V>]) {
-    debug_assert!((path as usize) < (1 << self.height));
-    debug_assert!(out.len() == self.height * Z);
-    for i in 0..self.height {
-      let index = self.get_index(i, path);
-      let bucket = &self.tree[index];
-      out[i * Z..(i + 1) * Z].copy_from_slice(&bucket.0);
-    }
-  }
-
-  /// Writes a path to the ORAM tree, expects the input to be in the correct format, no checks are done:
-  /// [Bucket0 (Root): [Block0, Block1], Bucket1 (Level1): [Block2, Block3], ...]
-  #[inline]
-  pub fn write_path(&mut self, path: PositionType, in_: &[Block<V>]) {
-    debug_assert!((path as usize) < (1 << self.height));
-    debug_assert!(in_.len() == self.height * Z);
-    for i in 0..self.height {
-      let index = self.get_index(i, path);
-      let bucket = &mut self.tree[index];
-      bucket.0.copy_from_slice(&in_[i * Z..(i + 1) * Z]);
-    }
-  }
-}
 
 /// The Circuit ORAM structure
 ///
@@ -115,7 +90,7 @@ pub struct CircuitORAM<V: Cmov + Pod> {
   pub max_n: usize,
   /// Height of the tree, public, single element tree has height 1, the depth of this element is 0
   pub h: usize,
-  /// The stash: has size `S + h * Z`. First S blocks are the actual stash the rest are the path used during operations.
+  /// The stash: holds up to `S` blocks (path accesses operate directly in-place on `tree`).
   pub stash: Vec<Block<V>>,
   /// The tree
   pub tree: HeapTree<Bucket<V>>,
@@ -124,19 +99,26 @@ pub struct CircuitORAM<V: Cmov + Pod> {
 }
 
 #[inline]
-fn read_and_remove_element<V: Cmov + Pod>(arr: &mut [Block<V>], k: K, ret: &mut V) -> bool {
-  let mut rv = false;
-
+fn read_and_remove_slice<V: Cmov + Pod>(arr: &mut [Block<V>], k: K, ret: &mut V, rv: &mut bool) {
   for item in arr {
     let matched = (!item.is_empty()) & (item.key == k);
-    debug_assert!((!matched) | (!rv));
+    debug_assert!((!matched) | (!*rv));
 
     ret.cmov(&item.value, matched);
     item.pos.cmov(&DUMMY_POS, matched);
-    rv.cmov(&true, matched);
+    *rv |= matched;
   }
+}
 
-  rv
+#[inline]
+fn remove_from_slice<V: Cmov + Pod>(arr: &mut [Block<V>], k: K, rv: &mut bool) {
+  for item in arr {
+    let matched = (!item.is_empty()) & (item.key == k);
+    debug_assert!((!matched) | (!*rv));
+
+    item.pos.cmov(&DUMMY_POS, matched);
+    *rv |= matched;
+  }
 }
 
 /// Removes an element identified by key k from an array.
@@ -145,15 +127,7 @@ fn read_and_remove_element<V: Cmov + Pod>(arr: &mut [Block<V>], k: K, ret: &mut 
 #[inline]
 pub fn remove_element<V: Cmov + Pod>(arr: &mut [Block<V>], k: K) -> bool {
   let mut rv = false;
-
-  for item in arr {
-    let matched = (!item.is_empty()) & (item.key == k);
-    debug_assert!((!matched) | (!rv));
-
-    item.pos.cmov(&DUMMY_POS, matched);
-    rv.cmov(&true, matched);
-  }
-
+  remove_from_slice(arr, k, &mut rv);
   rv
 }
 
@@ -168,7 +142,7 @@ pub fn write_block_to_empty_slot<V: Cmov + Pod>(arr: &mut [Block<V>], val: &Bloc
     debug_assert!((!matched) | (!rv));
 
     item.cmov(val, matched);
-    rv.cmov(&true, matched);
+    rv |= matched;
   }
 
   rv
@@ -178,23 +152,19 @@ pub fn write_block_to_empty_slot<V: Cmov + Pod>(arr: &mut [Block<V>], val: &Bloc
 ///
 /// # Arguments
 ///
-/// * `num` - The number whose bits are to be reversed.
+/// * `n` - The number whose bits are to be reversed.
 /// * `bits` - The number of bits to consider for the reversal.
 ///
 /// # Returns
 ///
 /// The number with its bits reversed.
 #[inline]
-pub fn reverse_bits(n: usize, bits: usize) -> usize {
-  let mut result = 0;
-  let mut value = n;
-
-  for _ in 0..bits {
-    result = (result << 1) | (value & 1);
-    value >>= 1;
+pub const fn reverse_bits(n: usize, bits: usize) -> usize {
+  if bits == 0 {
+    0
+  } else {
+    n.reverse_bits() >> (usize::BITS as usize - bits)
   }
-
-  result
 }
 
 #[inline]
@@ -219,18 +189,11 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
     debug_assert!(max_n > 1);
     debug_assert!(max_n <= u32::MAX as usize);
 
-    let h = {
-      let h0 = (max_n).ilog2() as usize;
-      if (1 << h0) < max_n {
-        h0 + 2
-      } else {
-        h0 + 1
-      }
-    };
+    let max_n = max_n.next_power_of_two();
+    let h = max_n.ilog2() as usize + 1;
     let tree = HeapTree::new(h);
-    let stash = vec![Block::<V>::default(); S + h * Z];
+    let stash = vec![Block::<V>::default(); S];
 
-    let max_n = 2usize.pow((h - 1) as u32);
     Self { max_n, h, stash, tree, evict_counter: 0 }
   }
 
@@ -263,68 +226,85 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
     oram
   }
 
-  /// Reads a path to the end of the stash
-  pub fn read_path_and_get_nodes(&mut self, pos: PositionType) {
-    debug_assert!((pos as usize) < self.max_n);
-    self.tree.read_path(pos, &mut self.stash[S..S + self.h * Z]);
+  /// Scans the stash and the tree path `pos` in-place, reading and removing `key` into `ret` if found.
+  #[inline]
+  fn read_and_remove_on_path(&mut self, pos: PositionType, key: K, ret: &mut V) -> bool {
+    assume!(unsafe: self.stash.len() == S);
+    let mut rv = false;
+    read_and_remove_slice(&mut self.stash, key, ret, &mut rv);
+    for depth in 0..self.h {
+      let bucket = self.tree.get_path_at_depth_mut(depth, pos);
+      read_and_remove_slice(&mut bucket.0, key, ret, &mut rv);
+    }
+    rv
   }
 
-  /// Writes back the path at the end of the stash
-  pub fn write_back_path(&mut self, pos: PositionType) {
-    debug_assert!((pos as usize) < self.max_n);
-    self.tree.write_path(pos, &self.stash[S..S + self.h * Z]);
+  /// Scans the stash and the tree path `pos` in-place, removing `key` if found.
+  #[inline]
+  pub fn remove_element_on_path(&mut self, pos: PositionType, key: K) -> bool {
+    assume!(unsafe: self.stash.len() == S);
+    let mut rv = false;
+    remove_from_slice(&mut self.stash, key, &mut rv);
+    for depth in 0..self.h {
+      let bucket = self.tree.get_path_at_depth_mut(depth, pos);
+      remove_from_slice(&mut bucket.0, key, &mut rv);
+    }
+    rv
   }
 
-  /// Alg. 4 - EvictOnceFast(path) in `CircuitORAM` paper
+  /// Alg. 4 - EvictOnceFast(path) in `CircuitORAM` paper, operating in-place on `stash` and `tree`.
   pub fn evict_once_fast(&mut self, pos: PositionType) {
     // UNDONE(git-10): Investigate using u8 and/or bitwise operations here instead of u32/bool cmov's
-    // UNDONE(git-11): This only supports n<=32. Is it enough?
+    // UNDONE(git-11): This only supports h <= 33 (32-bit PositionType). Is it enough?
     //
-    let mut deepest: [i32; 64] = [-1; 64];
-    let mut deepest_idx: [i32; 64] = [0; 64];
-    let mut target: [i32; 64] = [-1; 64];
-    let mut has_empty: [bool; 64] = [false; 64];
+    assume!(unsafe: self.h >= 2 && self.h <= MAX_HEIGHT);
+    assume!(unsafe: self.stash.len() == S);
+    let mut deepest: [i32; MAX_HEIGHT] = [-1; MAX_HEIGHT];
+    let mut deepest_idx: [i32; MAX_HEIGHT] = [0; MAX_HEIGHT];
+    let mut target: [i32; MAX_HEIGHT] = [-1; MAX_HEIGHT];
+    let mut has_empty: [bool; MAX_HEIGHT] = [false; MAX_HEIGHT];
 
-    let mut src = -1;
+    let mut src: i32 = -1;
     let mut dst: i32 = -1;
 
     // 1) First pass: (Alg 2 - PrepareDeepest in `CircuitORAM` paper).
-    // dst is the same as goal in the paper
-    // First level (including the stash):
-    //
-    for idx in 0..S + Z {
-      let deepest_level = common_suffix_length(self.stash[idx].pos, pos) as i32;
-      let deeper_flag = (!self.stash[idx].is_empty()) & (deepest_level > dst);
+    // `dst` is the same as goal in the paper.
+    // Level 0 combines `stash[0..S]` (indices `0..S`) and root bucket `tree[0]` (indices `S..S+Z`).
+    for (idx, item) in self.stash.iter().enumerate() {
+      let deepest_level = common_suffix_length(item.pos, pos) as i32;
+      let deeper_flag = (!item.is_empty()) & (deepest_level > dst);
       dst.cmov(&deepest_level, deeper_flag);
       deepest_idx[0].cmov(&(idx as i32), deeper_flag);
     }
+    for (slot, item) in self.tree.get_path_at_depth(0, pos).0.iter().enumerate() {
+      let deepest_level = common_suffix_length(item.pos, pos) as i32;
+      let deeper_flag = (!item.is_empty()) & (deepest_level > dst);
+      dst.cmov(&deepest_level, deeper_flag);
+      deepest_idx[0].cmov(&((S + slot) as i32), deeper_flag);
+    }
     src.cmov(&0, dst != -1);
 
-    let mut idx = S + Z;
-    // Remaining levels:
-    //
+    // Remaining levels 1..h (depth indices in `tree`, slot indices 0..Z within bucket).
     for i in 1..self.h {
       deepest[i].cmov(&src, dst >= i as i32);
       let mut bucket_deepest_level: i32 = -1;
-      for _ in 0..Z {
-        let deepest_level = common_suffix_length(self.stash[idx].pos, pos) as i32;
-        let is_empty = self.stash[idx].is_empty();
-        has_empty[i].cmov(&true, is_empty);
+      let bucket = &self.tree.get_path_at_depth(i, pos).0;
+      for (slot, item) in bucket.iter().enumerate() {
+        let deepest_level = common_suffix_length(item.pos, pos) as i32;
+        let is_empty = item.is_empty();
+        has_empty[i] |= is_empty;
 
         let deeper_flag = (!is_empty) & (deepest_level > bucket_deepest_level);
         bucket_deepest_level.cmov(&deepest_level, deeper_flag);
-        deepest_idx[i].cmov(&(idx as i32), deeper_flag);
-
-        idx += 1;
+        deepest_idx[i].cmov(&(slot as i32), deeper_flag);
       }
 
-      let deepper_flag = bucket_deepest_level > dst;
-      src.cmov(&(i as i32), deepper_flag);
-      dst.cmov(&bucket_deepest_level, deepper_flag);
+      let deeper_flag = bucket_deepest_level > dst;
+      src.cmov(&(i as i32), deeper_flag);
+      dst.cmov(&bucket_deepest_level, deeper_flag);
     }
 
     // 2) Second pass: (Alg 3 - PrepareTarget in CircuitORAM paper).
-    //
     src = -1;
     dst = -1;
     for i in (1..self.h).rev() {
@@ -339,46 +319,49 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
     target[0].cmov(&dst, src == 0);
 
     // 3) Third pass: Actually move the data (end of Alg 4 - EvictOnceFast in CircuitORAM paper).
-    //
-    // First level (including the stash)
+    // Level 0: stash + root bucket.
     let mut hold = Block::<V>::default();
-    for idx in 0..S + Z {
-      let is_deepest = deepest_idx[0] == idx as i32;
-      let read_and_remove_flag = is_deepest & (target[0] != -1);
-      hold.cmov(&self.stash[idx], read_and_remove_flag);
-      self.stash[idx].pos.cmov(&DUMMY_POS, read_and_remove_flag);
+    let move_l0 = target[0] != -1;
+    for (idx, item) in self.stash.iter_mut().enumerate() {
+      let read_and_remove_flag = (deepest_idx[0] == idx as i32) & move_l0;
+      hold.cmov(item, read_and_remove_flag);
+      item.pos.cmov(&DUMMY_POS, read_and_remove_flag);
     }
-    dst = target[0];
+    for (slot, item) in self.tree.get_path_at_depth_mut(0, pos).0.iter_mut().enumerate() {
+      let read_and_remove_flag = (deepest_idx[0] == (S + slot) as i32) & move_l0;
+      hold.cmov(item, read_and_remove_flag);
+      item.pos.cmov(&DUMMY_POS, read_and_remove_flag);
+    }
+    let mut dst = target[0];
 
-    // Remaining levels except the last
-    let mut idx = S + Z;
+    // Remaining levels except the last.
     for i in 1..(self.h - 1) {
       let has_target_flag = target[i] != -1;
       let place_dummy_flag = (i as i32 == dst) & (!has_target_flag);
-      for _ in 0..Z {
+      let bucket = &mut self.tree.get_path_at_depth_mut(i, pos).0;
+      for (slot, item) in bucket.iter_mut().enumerate() {
         // case 0: level i is neither a dest and not a src
-        //         hasTargetFlag = false, placeDummyFlag = false
+        //         has_target_flag = false, place_dummy_flag = false
         //         nothing will change
         // case 1: level i is a dest but not a src
-        //         hasTargetFlag = false, placeDummyFlag = true
+        //         has_target_flag = false, place_dummy_flag = true
         //         hold will be swapped with each dummy slot
         //         after the first swap, hold will become dummy, and the
         //         subsequent swaps have no effect.
         // case 2: level i is a src but not a dest
-        //         hasTargetFlag = true, placeDummyFlag = false
+        //         has_target_flag = true, place_dummy_flag = false
         //         hold must be dummy originally (eviction cannot carry two
         //         blocks). hold will be swapped with the slot that evicts to
         //         deepest.
         // case 3: level i is both a src and a dest
-        //         hasTargetFlag = true, placeDummyFlag = false
+        //         has_target_flag = true, place_dummy_flag = false
         //         hold will be swapped with the slot that evicts to deepest,
         //         which fulfills both src and dest requirements.
-        let is_deepest = deepest_idx[i] == idx as i32;
+        let is_deepest = deepest_idx[i] == slot as i32;
         let read_and_remove_flag = is_deepest & has_target_flag;
-        let write_flag = (self.stash[idx].is_empty()) & place_dummy_flag;
+        let write_flag = item.is_empty() & place_dummy_flag;
         let swap_flag = read_and_remove_flag | write_flag;
-        hold.cxchg(&mut self.stash[idx], swap_flag);
-        idx += 1;
+        hold.cxchg(item, swap_flag);
       }
 
       dst.cmov(&target[i], has_target_flag | place_dummy_flag);
@@ -387,20 +370,12 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
     // last level (this should not be called if h=1, but we just assert h>1)
     let place_dummy_flag = ((self.h - 1) as i32) == dst;
     let mut written = false;
-    for _ in 0..Z {
-      let write_flag = (self.stash[idx].is_empty()) & place_dummy_flag & (!written);
+    let last_bucket = &mut self.tree.get_path_at_depth_mut(self.h - 1, pos).0;
+    for item in last_bucket.iter_mut() {
+      let write_flag = item.is_empty() & place_dummy_flag & (!written);
       written |= write_flag;
-      self.stash[idx].cmov(&hold, write_flag);
-      idx += 1;
+      item.cmov(&hold, write_flag);
     }
-  }
-
-  // Reads a path, performs evictions and writes back the path
-  fn perform_eviction(&mut self, pos: PositionType) {
-    debug_assert!((pos as usize) < self.max_n);
-    self.read_path_and_get_nodes(pos);
-    self.evict_once_fast(pos);
-    self.write_back_path(pos);
   }
 
   /// (Alg. 6 - Evict Deterministic in `CircuitORAM` paper).
@@ -408,20 +383,25 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
   /// * restores Inv1.
   fn perform_deterministic_evictions(&mut self) {
     // Empirically we found out this strategy works if reading and fetching a path is cheap
+    let mask = self.max_n as PositionType - 1;
     for _ in 0..EVICTIONS_PER_OP {
       // let evict_pos = reverse_bits(self.evict_counter, self.h - 1);
       let evict_pos = self.evict_counter;
-      self.perform_eviction(evict_pos);
-      self.evict_counter = (self.evict_counter + 1) % (self.max_n as PositionType);
+      debug_assert!((evict_pos as usize) < self.max_n);
+      self.evict_once_fast(evict_pos);
+      self.evict_counter = (self.evict_counter + 1) & mask;
     }
     // UNDONE(git-12): Otherwise, if fetching a path is expensive, we should increase the stash size and do two evictions on the same path. (so read and write are only called once)
 
     // debug_assert that the stash has at least one empty slot:
-    let mut ok = false;
-    for elem in &self.stash[..S] {
-      ok.cmov(&true, elem.is_empty());
+    #[cfg(debug_assertions)]
+    {
+      let mut ok = false;
+      for elem in &self.stash {
+        ok |= elem.is_empty();
+      }
+      debug_assert!(ok);
     }
-    debug_assert!(ok);
     // UNDONE(git-13): have a failure recovery path if it doesn't.
   }
 
@@ -440,16 +420,14 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
   pub fn read(&mut self, pos: PositionType, new_pos: PositionType, key: K, ret: &mut V) -> bool {
     debug_assert!((pos as usize) < self.max_n);
     debug_assert!((new_pos as usize) < self.max_n || new_pos == DUMMY_POS);
+    assume!(unsafe: self.stash.len() == S);
 
-    self.read_path_and_get_nodes(pos);
-
-    let found = read_and_remove_element(&mut self.stash, key, ret);
+    let found = self.read_and_remove_on_path(pos, key, ret);
     let mut to_write = Block { pos: new_pos, key, value: *ret };
     to_write.pos.cmov(&DUMMY_POS, !found);
-    write_block_to_empty_slot(&mut self.stash[..S], &to_write); // Succeeds due to Inv1.
+    write_block_to_empty_slot(&mut self.stash, &to_write); // Succeeds due to Inv1.
 
     self.evict_once_fast(pos);
-    self.write_back_path(pos);
     self.perform_deterministic_evictions();
 
     found
@@ -472,21 +450,16 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
     debug_assert!((pos as usize) < self.max_n);
     // I am not handling DUMMY_POS here, because it seems to never be the case where this would be needed.
     debug_assert!((new_pos as usize) < self.max_n);
+    assume!(unsafe: self.stash.len() == S);
 
-    self.read_path_and_get_nodes(pos);
-
-    let found = remove_element(&mut self.stash, key);
+    let found = self.remove_element_on_path(pos, key);
 
     let mut target_pos = DUMMY_POS;
     target_pos.cmov(&new_pos, found);
 
-    write_block_to_empty_slot(
-      &mut self.stash[..S],
-      &Block::<V> { pos: target_pos, key, value: val },
-    ); // Succeeds due to Inv1.
+    write_block_to_empty_slot(&mut self.stash, &Block::<V> { pos: target_pos, key, value: val }); // Succeeds due to Inv1.
 
     self.evict_once_fast(pos);
-    self.write_back_path(pos);
     self.perform_deterministic_evictions();
 
     found
@@ -514,33 +487,29 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
   ) -> bool {
     debug_assert!((pos as usize) < self.max_n);
     debug_assert!((new_pos as usize) < self.max_n || new_pos == DUMMY_POS);
+    assume!(unsafe: self.stash.len() == S);
 
-    self.read_path_and_get_nodes(pos);
-    // println!("{:?}", self.stash);
+    let found = self.remove_element_on_path(pos, key);
 
-    let found = remove_element(&mut self.stash, key);
-    // println!("{:?}", found);
-
-    write_block_to_empty_slot(&mut self.stash[..S], &Block::<V> { pos: new_pos, key, value: val }); // Succeeds due to Inv1.
-                                                                                                    // println!("{:?}", self.stash);
+    write_block_to_empty_slot(&mut self.stash, &Block::<V> { pos: new_pos, key, value: val }); // Succeeds due to Inv1.
 
     self.evict_once_fast(pos);
-    self.write_back_path(pos);
     self.perform_deterministic_evictions();
 
     found
   }
 
-  /// Updates a value in the ORAM using a provided update function.
-  /// If the element is not in the ORAM, it is inserted with the result of calling the update function on the default value.
+  /// Updates a value in the ORAM using `update_func`, which returns `(keep, output)`.
+  /// If `keep` is false, the block is dropped (`DUMMY_POS`) instead of being reinserted.
+  ///
   /// # Arguments
   /// * `pos` - The current position of the block.
   /// * `new_pos` - The new position of the block, should be uniformly random on the size of the ORAM.
   /// * `key` - The key of the block.
-  /// * `update_func` - The function to update the value.
+  /// * `update_func` - The function to update the value and decide whether to retain the block.
   ///
   /// # Returns
-  /// * A tuple containing a boolean indicating if the element was found and the result of the update function.
+  /// * A tuple containing a boolean indicating if the element was found and the result of `update_func`.
   pub fn update<T, F>(
     &mut self,
     pos: PositionType,
@@ -549,21 +518,21 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug> CircuitORAM<V> {
     update_func: F,
   ) -> (bool, T)
   where
-    F: FnOnce(&mut V) -> T,
+    F: FnOnce(&mut V) -> (bool, T),
   {
     debug_assert!((pos as usize) < self.max_n);
-    debug_assert!((new_pos as usize) < self.max_n);
-
-    self.read_path_and_get_nodes(pos);
+    debug_assert!((new_pos as usize) < self.max_n || new_pos == DUMMY_POS);
+    assume!(unsafe: self.stash.len() == S);
 
     let mut val = V::default();
-    let found = read_and_remove_element(&mut self.stash, key, &mut val);
-    let rv = update_func(&mut val);
+    let found = self.read_and_remove_on_path(pos, key, &mut val);
+    let (keep, rv) = update_func(&mut val);
 
-    write_block_to_empty_slot(&mut self.stash[..S], &Block::<V> { pos: new_pos, key, value: val }); // Succeeds due to Inv1.
+    let mut target_pos = DUMMY_POS;
+    target_pos.cmov(&new_pos, keep);
+    write_block_to_empty_slot(&mut self.stash, &Block::<V> { pos: target_pos, key, value: val }); // Succeeds due to Inv1.
 
     self.evict_once_fast(pos);
-    self.write_back_path(pos);
     self.perform_deterministic_evictions();
 
     (found, rv)
@@ -739,7 +708,7 @@ mod tests {
       } else if op == 3 {
         let found = oram.update(pmap[key], new_pos, key as K, |v| {
           *v = val;
-          *v
+          (true, *v)
         });
         assert_eq!(found.0, used[key]);
         if used[key] {
@@ -765,6 +734,24 @@ mod tests {
   //   oram.evict_once_fast(0);
   //   assert!(oram.stash[0].is_empty());
   // }
+
+  #[test]
+  fn test_reverse_bits_equivalence() {
+    fn rev_loop(mut n: usize, bits: usize) -> usize {
+      let mut result = 0;
+      for _ in 0..bits {
+        result = (result << 1) | (n & 1);
+        n >>= 1;
+      }
+      result
+    }
+
+    for bits in 0..=32 {
+      for &n in &[0usize, 1, 0b10110, 0xDEAD_BEEF, usize::MAX] {
+        assert_eq!(reverse_bits(n, bits), rev_loop(n, bits), "mismatch for n={n:#x}, bits={bits}");
+      }
+    }
+  }
 
   #[test]
   fn test_circuitoram_repetitive() {
