@@ -92,7 +92,7 @@ const fn elems_per_chunk<T>() -> usize {
 /// Fixed 64-byte leaf chunk packing multiple small elements (`size_of::<T>() <= 32`) per ORAM block.
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
-struct PackedChunk<T: Cmov + Pod>([u64; 8], core::marker::PhantomData<T>);
+pub(crate) struct PackedChunk<T: Cmov + Pod>([u64; 8], core::marker::PhantomData<T>);
 
 // Safety: `PackedChunk<T>` is `#[repr(C, align(8))]` over `[u64; 8]` plus zero-sized `PhantomData<T>`.
 unsafe impl<T: Cmov + Pod> Zeroable for PackedChunk<T> {}
@@ -130,7 +130,7 @@ impl<T: Cmov + Pod + std::fmt::Debug> std::fmt::Debug for PackedChunk<T> {
 
 /// ORAM backing for `MultiWayArray`: unpadded `T` when `size_of::<T>() > 32`, or packed 64B chunks.
 #[derive(Debug)]
-enum OramData<T: Cmov + Pod> {
+pub(crate) enum OramData<T: Cmov + Pod> {
   Single(CircuitORAM<T>),
   Chunk64(CircuitORAM<PackedChunk<T>>),
 }
@@ -141,6 +141,39 @@ impl<T: Cmov + Pod + Default + std::fmt::Debug> OramData<T> {
       Self::Single(CircuitORAM::new(oram_chunks))
     } else {
       Self::Chunk64(CircuitORAM::new(oram_chunks))
+    }
+  }
+
+  #[inline(always)]
+  fn read_elem(
+    &mut self,
+    old_pos: PositionType,
+    new_pos: PositionType,
+    key: DefaultKey,
+    sub_idx: usize,
+    out: &mut T,
+  ) {
+    let chunk_len = elems_per_chunk::<T>();
+    match self {
+      Self::Single(oram) => {
+        assume!(unsafe: chunk_len == 1);
+        *out = T::default();
+        let _ = oram.read(old_pos, new_pos, key, out);
+      }
+      Self::Chunk64(oram) => {
+        assume!(unsafe: chunk_len > 1);
+        let mut chunk = PackedChunk::<T>::default();
+        let _ = oram.read(old_pos, new_pos, key, &mut chunk);
+        oblivious_read_index(chunk.as_slice(), sub_idx, out);
+      }
+    }
+  }
+
+  #[inline(always)]
+  fn prefetch_leaf(&self, pos: PositionType) {
+    match self {
+      Self::Single(oram) => oram.prefetch_leaf(pos),
+      Self::Chunk64(oram) => oram.prefetch_leaf(pos),
     }
   }
 }
@@ -347,13 +380,13 @@ where
   T: Cmov + Pod,
 {
   /// The actual data storage oram
-  data: OramData<T>,
+  pub(crate) data: OramData<T>,
   /// The position maps for each subarray
-  pos_map: [RecursivePositionMap; W],
+  pub(crate) pos_map: [RecursivePositionMap; W],
   /// Logical length of each subarray
   n: usize,
   /// Inline PRNG to avoid thread-local RNG lookups on every access
-  rng: ChaCha12Rng,
+  pub(crate) rng: ChaCha12Rng,
 }
 
 impl<T, const W: usize> MultiWayArray<T, W>
@@ -446,18 +479,26 @@ where
     debug_assert!(index < self.n, "Index out of bounds");
     let chunk_len = elems_per_chunk::<T>();
     let (old_pos, new_pos, key) = self.step_pos(subarray, index / chunk_len);
-    match &mut self.data {
-      OramData::Single(oram) => {
-        assume!(unsafe: chunk_len == 1);
-        *out = T::default();
-        let _ = oram.read(old_pos, new_pos, key, out);
-      }
-      OramData::Chunk64(oram) => {
-        assume!(unsafe: chunk_len > 1);
-        let mut chunk = PackedChunk::<T>::default();
-        let _ = oram.read(old_pos, new_pos, key, &mut chunk);
-        oblivious_read_index(chunk.as_slice(), index % chunk_len, out);
-      }
+    self.data.read_elem(old_pos, new_pos, key, index % chunk_len, out);
+  }
+
+  /// Reads one element from each of the `W` subarrays, prefetching all `W` tree paths upfront.
+  pub fn read_all_subarrays(&mut self, indices: [usize; W], outs: &mut [T; W]) {
+    let chunk_len = elems_per_chunk::<T>();
+    let mut old_pos = [0 as PositionType; W];
+    let mut new_pos = [0 as PositionType; W];
+    let mut keys = [0 as DefaultKey; W];
+    let mut sub_indices = [0usize; W];
+    for (w, &idx) in indices.iter().enumerate() {
+      assume!(unsafe: idx < self.n);
+      (old_pos[w], new_pos[w], keys[w]) = self.step_pos(w, idx / chunk_len);
+      sub_indices[w] = idx % chunk_len;
+    }
+    for &p in &old_pos {
+      self.data.prefetch_leaf(p);
+    }
+    for w in 0..W {
+      self.data.read_elem(old_pos[w], new_pos[w], keys[w], sub_indices[w], &mut outs[w]);
     }
   }
 
@@ -819,5 +860,26 @@ mod tests {
     assert_eq!(nz_out, NonZeroDefault(42));
     nz.read(3, &mut nz_out);
     assert_eq!(nz_out, NonZeroDefault(777));
+  }
+
+  #[test]
+  fn test_read_all_subarrays() {
+    let mut chunked = MultiWayArray::<u64, 2>::new(64);
+    chunked.write_subarray(0, 5, 111);
+    chunked.write_subarray(1, 9, 222);
+    let mut outs = [0u64; 2];
+    chunked.read_all_subarrays([5, 9], &mut outs);
+    assert_eq!(outs, [111, 222]);
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Zeroable, Pod)]
+    struct Big([u64; 8]);
+    impl_cmov_for_pod!(Big);
+    let mut single = MultiWayArray::<Big, 2>::new(16);
+    single.write_subarray(0, 1, Big([1; 8]));
+    single.write_subarray(1, 3, Big([3; 8]));
+    let mut bouts = [Big::default(); 2];
+    single.read_all_subarrays([2, 3], &mut bouts);
+    assert_eq!(bouts, [Big::default(), Big([3; 8])]);
   }
 }

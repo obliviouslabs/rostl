@@ -33,12 +33,21 @@ const LINEAR_MAP_SIZE: usize = LEVEL_0_BUCKETS * FAN_OUT;
 const_assert!(LINEAR_MAP_SIZE.is_power_of_two());
 
 const_assert!(FAN_OUT.is_power_of_two());
-const LEVELN_BITS: usize = FAN_OUT.ilog2() as usize;
-const MASKN: usize = FAN_OUT - 1;
+/// Number of child index bits per recursive position-map tree level.
+#[doc(hidden)]
+pub const LEVELN_BITS: usize = FAN_OUT.ilog2() as usize;
+/// Bitmask selecting one child slot within an `InternalNode`.
+#[doc(hidden)]
+pub const MASKN: usize = FAN_OUT - 1;
 
+/// Fixed-fanout position-map node storing `FAN_OUT` child ORAM leaf positions.
+#[doc(hidden)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Zeroable)]
-struct InternalNode([PositionType; FAN_OUT]);
+pub struct InternalNode(
+  /// Child leaf positions indexed by `MASKN`.
+  pub [PositionType; FAN_OUT],
+);
 unsafe impl Pod for InternalNode {}
 const_assert!(size_of::<InternalNode>() == FAN_OUT * size_of::<PositionType>());
 impl_cmov_for_pod!(InternalNode);
@@ -62,16 +71,20 @@ pub struct RecursivePositionMap {
   /// The first level
   linear_oram: LinearORAM<InternalNode>,
   /// Remaining levels
-  recursive_orams: Vec<CircuitORAM<InternalNode>>,
+  #[doc(hidden)]
+  pub recursive_orams: Vec<CircuitORAM<InternalNode>>,
   /// The number of positions in the ORAM
   pub n: usize,
   /// Exclusive upper bound on valid ORAM leaf indices (`max_n`).
-  leaf_max: usize,
+  #[doc(hidden)]
+  pub leaf_max: usize,
   /// The depth of the ORAM,
   /// i.e. the number of levels in the recursive ORAM
-  h: usize, // public
+  #[doc(hidden)]
+  pub h: usize, // public
   /// Inline PRNG to avoid thread-local RNG lookups on every ORAM access
-  rng: ChaCha12Rng,
+  #[doc(hidden)]
+  pub rng: ChaCha12Rng,
 }
 
 impl RecursivePositionMap {
@@ -110,13 +123,15 @@ impl RecursivePositionMap {
     Self { linear_oram: first_level, recursive_orams: data_maps, n, leaf_max, h, rng }
   }
 
-  /// Single-pass oblivious read-and-update of `self.linear_oram.data[bucket_idx].0[sub_idx]`.
+  /// Single-pass oblivious read-and-conditional-update of `self.linear_oram.data[bucket_idx].0[sub_idx]`.
+  #[doc(hidden)]
   #[inline]
-  fn access_level0(
+  pub fn access_level0_cond(
     &mut self,
     bucket_idx: usize,
     sub_idx: usize,
     new_val: PositionType,
+    write_enable: bool,
   ) -> PositionType {
     assume!(unsafe: bucket_idx < self.linear_oram.data.len());
     assume!(unsafe: sub_idx < FAN_OUT);
@@ -126,6 +141,8 @@ impl RecursivePositionMap {
       m.cmov(&PositionType::MAX, j == sub_idx);
     }
 
+    let mut write_mask: PositionType = 0;
+    write_mask.cmov(&PositionType::MAX, write_enable);
     let mut acc = [0 as PositionType; FAN_OUT];
     for (b, node) in self.linear_oram.data.iter_mut().enumerate() {
       let mut bmask: PositionType = 0;
@@ -133,8 +150,9 @@ impl RecursivePositionMap {
       for (j, acc_j) in acc.iter_mut().enumerate() {
         let v = node.0[j];
         let m = bmask & lane_mask[j];
+        let wm = m & write_mask;
         *acc_j |= v & m;
-        node.0[j] = (v & !m) | (new_val & m);
+        node.0[j] = (v & !wm) | (new_val & wm);
       }
     }
 
@@ -143,6 +161,17 @@ impl RecursivePositionMap {
       ret |= v;
     }
     ret
+  }
+
+  /// Single-pass oblivious read-and-update of `self.linear_oram.data[bucket_idx].0[sub_idx]`.
+  #[inline]
+  fn access_level0(
+    &mut self,
+    bucket_idx: usize,
+    sub_idx: usize,
+    new_val: PositionType,
+  ) -> PositionType {
+    self.access_level0_cond(bucket_idx, sub_idx, new_val, true)
   }
 
   /// Accesses the position of a key `k` and updates it to `new_pos`.

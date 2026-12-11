@@ -5,15 +5,29 @@ use assume::assume;
 use bytemuck::{Pod, Zeroable};
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha12Rng;
+use rostl_oram::{
+  linear_oram::{oblivious_read_index, oblivious_write_index},
+  prelude::{sample_pos, DefaultKey, PositionType, DUMMY_POS},
+  recursive_oram::{InternalNode, RecursivePositionMap, LEVELN_BITS, MASKN},
+};
 use rostl_primitives::{
   cmov_body, cxchg_body, impl_cmov_for_generic_pod,
+  ooption::OOption,
   traits::{_Cmovbase, cswap, Cmov},
 };
+use rostl_sort::bitonic::bitonic_payload_sort;
 
 use seq_macro::seq;
 use static_assertions::const_assert;
 
-use crate::{array::MultiWayArray, queue::ShortQueue};
+use crate::{
+  array::{MultiWayArray, OramData},
+  queue::ShortQueue,
+};
+
+// UNDONE(): tune MAP_BATCH_CAP
+/// Maximum map lookups processed per two-phase ORAM batch wave.
+const MAP_BATCH_CAP: usize = 512;
 
 // Size of the insertion queue for deamortized insertions that failed.
 const INSERTION_QUEUE_MAX_SIZE: usize = 10;
@@ -152,6 +166,51 @@ where
   }
 }
 
+/// Reusable batch scratch buffers for `UnsortedMap`.
+#[derive(Debug, Default)]
+struct Scratch<K: OHash, V: Cmov + Pod> {
+  keys: Vec<K>,
+  buckets: Vec<Bucket<K, V>>,
+  packed: Vec<u64>,        // `(bucket_idx << 32) | orig_idx` sort keys
+  sorted_cids: Vec<usize>, // sorted cuckoo bucket indices
+  sorted_keys: Vec<K>,
+  ord: Vec<u32>, // original query indices for un-routing
+  pos: Vec<PositionType>,
+  new_pos: Vec<PositionType>,
+  sorted_oram_keys: Vec<DefaultKey>, // `(cid << 1) | table`
+  keep: Vec<bool>,                   // also split as `(pos_keep, pos_found)` in `access_pos_batch`
+  hits: Vec<OOption<V>>,             // table-1 results before un-routing
+  curr_new_pos: Vec<PositionType>,
+  next_new_pos: Vec<PositionType>,
+  sorted_curr_keys: Vec<DefaultKey>,
+  nodes: Vec<InternalNode>,
+}
+
+impl<K: OHash + Default, V: Cmov + Pod + Default> Scratch<K, V> {
+  fn ensure(&mut self, m: usize, has_pos_levels: bool) {
+    if self.keys.len() < m {
+      let total = 2 * m;
+      self.keys.resize(m, K::default());
+      self.buckets.resize(total, Bucket::default());
+      self.packed.resize(m, 0);
+      self.sorted_cids.resize(m, 0);
+      self.sorted_keys.resize(total, K::default());
+      self.ord.resize(total, 0);
+      self.pos.resize(total, 0 as PositionType);
+      self.new_pos.resize(total, 0 as PositionType);
+      self.sorted_oram_keys.resize(total, 0 as DefaultKey);
+      self.keep.resize(total, false);
+      self.hits.resize(m, OOption::default());
+      self.curr_new_pos.resize(m, 0 as PositionType);
+    }
+    if has_pos_levels && self.nodes.len() < m {
+      self.next_new_pos.resize(m, 0 as PositionType);
+      self.sorted_curr_keys.resize(m, 0 as DefaultKey);
+      self.nodes.resize(m, InternalNode::default());
+    }
+  }
+}
+
 /// An unsorted map that is oblivious to the access pattern.
 /// The map uses cuckoo hashing with `BUCKET_SIZE` (4) elements per bucket, two tables, and a deamortization queue.
 /// `INSERTION_QUEUE_MAX_SIZE` is the maximum size of the deamortization queue.
@@ -180,6 +239,8 @@ where
   insertion_queue: ShortQueue<InlineElement<K, V>, INSERTION_QUEUE_MAX_SIZE>,
   /// Inline PRNG to avoid thread-local RNG lookups on every eviction
   rng: ChaCha12Rng,
+  /// Reusable batch scratch buffers
+  scratch: Scratch<K, V>,
 }
 
 impl<K, V> UnsortedMap<K, V>
@@ -202,13 +263,35 @@ where
       hash_builders: [RandomState::new(), RandomState::new()],
       insertion_queue: ShortQueue::new(),
       rng: ChaCha12Rng::from_os_rng(),
+      scratch: Scratch::default(),
     }
   }
 
   #[inline(always)]
+  fn hash_bucket(builder: &RandomState, table_size: usize, key: &K) -> usize {
+    let h = builder.hash_one(key);
+    (((h as u128) * (table_size as u128)) >> 64) as usize
+  }
+
+  #[inline(always)]
   fn hash_key<const TABLE: usize>(&self, key: &K) -> usize {
-    let h = self.hash_builders[TABLE].hash_one(key);
-    (((h as u128) * (self.table_size as u128)) >> 64) as usize
+    Self::hash_bucket(&self.hash_builders[TABLE], self.table_size, key)
+  }
+
+  #[inline(always)]
+  fn read_from_queue(
+    queue: &ShortQueue<InlineElement<K, V>, INSERTION_QUEUE_MAX_SIZE>,
+    key: K,
+    ret: &mut V,
+  ) -> bool {
+    let mut found = false;
+    for element in &queue.elements.data {
+      #[allow(clippy::needless_bitwise_bool)]
+      let found_local = !element.is_empty() & (element.value.key == key);
+      ret.cmov(&element.value.value, found_local);
+      found |= found_local;
+    }
+    found
   }
 
   /// Tries to get a value from the map.
@@ -220,26 +303,39 @@ where
   /// * If the key wasn't found, `ret` is not modified
   pub fn get(&mut self, key: K, ret: &mut V) -> bool {
     let mut found = false;
-    let mut tmp: Bucket<K, V> = Default::default();
-
-    // Tries to get the element from each table:
-    // seq! does manual loop unrolling in rust. We need it to be able to use the constant INDEX in the hash_key function.
-    seq!(INDEX in 0..2 {
-      let hash = self.hash_key::<INDEX>(&key);
-      self.table.read_subarray(INDEX, hash, &mut tmp);
-      let found_local = tmp.read_if_exists(key, ret);
-      found |= found_local;
-    });
-
-    // Tries to get the element from the deamortization queue:
-    for element in &self.insertion_queue.elements.data {
-      #[allow(clippy::needless_bitwise_bool)]
-      let found_local = !element.is_empty() & (element.value.key == key);
-      ret.cmov(&element.value.value, found_local);
-      found |= found_local;
+    let mut buckets: [Bucket<K, V>; 2] = Default::default();
+    let hashes = [self.hash_key::<0>(&key), self.hash_key::<1>(&key)];
+    self.table.read_all_subarrays(hashes, &mut buckets);
+    for bucket in &buckets {
+      found |= bucket.read_if_exists(key, ret);
     }
 
+    found |= Self::read_from_queue(&self.insertion_queue, key, ret);
     found
+  }
+
+  /// Reads `out.len()` lookups via two-phase `MultiWayArray` batching over both tables at once.
+  pub fn get_batch_into<F>(&mut self, out: &mut [OOption<V>], mut key_at: F)
+  where
+    F: FnMut(usize) -> K,
+  {
+    let n = out.len();
+    if n == 0 {
+      return;
+    }
+    let has_pos_levels = self.table.pos_map[0].h > 0 || self.table.pos_map[1].h > 0;
+    self.scratch.ensure(n.min(MAP_BATCH_CAP), has_pos_levels);
+    for (chunk_idx, out_chunk) in out.chunks_mut(MAP_BATCH_CAP).enumerate() {
+      let base_idx = chunk_idx * MAP_BATCH_CAP;
+      let m = out_chunk.len();
+      for (j, slot) in self.scratch.keys[..m].iter_mut().enumerate() {
+        *slot = key_at(base_idx + j);
+      }
+      self.read_batch_chunk(out_chunk);
+      for (&key, slot) in self.scratch.keys[..m].iter().zip(out_chunk.iter_mut()) {
+        slot.is_some |= Self::read_from_queue(&self.insertion_queue, key, &mut slot.value);
+      }
+    }
   }
 
   /// Tries to insert an element into some of the hash tables, in case of collisions, the element is replaced.
@@ -325,6 +421,193 @@ where
     }
 
     assert!(updated);
+  }
+
+  /// Two-phase batched position lookup and update on `pos_map` for `sorted_cids[..m]`,
+  /// reading `new_pos[base..base + m]` and writing old leaf positions into `pos[base..base + m]`.
+  #[allow(clippy::needless_bitwise_bool)]
+  fn access_pos_batch(
+    pos_map: &mut RecursivePositionMap,
+    scratch: &mut Scratch<K, V>,
+    base: usize,
+    m: usize,
+  ) {
+    assume!(unsafe: m > 0);
+    assume!(unsafe: m <= MAP_BATCH_CAP);
+    assume!(unsafe: scratch.sorted_cids.len() >= m);
+    assume!(unsafe: scratch.new_pos.len() >= base + m);
+    assume!(unsafe: scratch.pos.len() >= base + m);
+    assume!(unsafe: scratch.curr_new_pos.len() >= m);
+    assume!(unsafe: scratch.keep.len() >= 2 * m);
+
+    let sorted_cids = &scratch.sorted_cids[..m];
+    let new_leaf_pos = &scratch.new_pos[base..base + m];
+    let pos = &mut scratch.pos[base..base + m];
+    let curr_new_pos = &mut scratch.curr_new_pos[..m];
+
+    let h = pos_map.h;
+    let total_shift = h * LEVELN_BITS;
+    let mut prev_c0 = 0usize;
+    let mut prev_p = 0 as PositionType;
+    for j in 0..m {
+      let k = sorted_cids[j];
+      assume!(unsafe: k < pos_map.n);
+      assume!(unsafe: (new_leaf_pos[j] as usize) < pos_map.leaf_max);
+      assume!(unsafe: j == 0 || k >= sorted_cids[j - 1]);
+      curr_new_pos[j] = if h == 0 {
+        new_leaf_pos[j]
+      } else {
+        sample_pos(&mut pos_map.rng, pos_map.recursive_orams[0].max_n)
+      };
+      let c0 = k >> total_shift;
+      let is_first = (j == 0) | (c0 != prev_c0);
+      let mut p =
+        pos_map.access_level0_cond(c0 >> LEVELN_BITS, c0 & MASKN, curr_new_pos[j], is_first);
+      if j > 0 {
+        p.cmov(&prev_p, !is_first);
+      }
+      pos[j] = p;
+      prev_p = p;
+      prev_c0 = c0;
+    }
+
+    if h > 0 {
+      assume!(unsafe: scratch.next_new_pos.len() >= m);
+      assume!(unsafe: scratch.sorted_curr_keys.len() >= m);
+      assume!(unsafe: scratch.nodes.len() >= m);
+      let next_new_pos = &mut scratch.next_new_pos[..m];
+      let sorted_curr_keys = &mut scratch.sorted_curr_keys[..m];
+      let nodes = &mut scratch.nodes[..m];
+      let (pos_keep, pos_found) = scratch.keep[..2 * m].split_at_mut(m);
+
+      for lvl in 0..h {
+        let shift = (h - 1 - lvl) * LEVELN_BITS;
+        let next_max_n =
+          if lvl + 1 == h { pos_map.leaf_max } else { pos_map.recursive_orams[lvl + 1].max_n };
+
+        for j in 0..m {
+          let ck = (sorted_cids[j] >> (shift + LEVELN_BITS)) as DefaultKey;
+          sorted_curr_keys[j] = ck;
+          pos_keep[j] = (j == 0) | (ck != sorted_curr_keys[j.saturating_sub(1)]);
+          next_new_pos[j] =
+            if lvl + 1 == h { new_leaf_pos[j] } else { sample_pos(&mut pos_map.rng, next_max_n) };
+        }
+
+        pos_map.recursive_orams[lvl].batch_read_and_remove(
+          &mut pos_map.rng,
+          pos,
+          sorted_curr_keys,
+          nodes,
+          pos_found,
+        );
+        for j in (0..m).rev() {
+          let mask = (sorted_cids[j] >> shift) & MASKN;
+          let mut child = DUMMY_POS;
+          oblivious_read_index(&nodes[j].0, mask, &mut child);
+          pos[j] = child;
+          if j + 1 < m {
+            let next_node = nodes[j + 1];
+            nodes[j].cmov(&next_node, !pos_keep[j + 1]);
+          }
+          oblivious_write_index(&mut nodes[j].0, mask, next_new_pos[j]);
+        }
+
+        pos_map.recursive_orams[lvl].batch_write_back(
+          curr_new_pos,
+          sorted_curr_keys,
+          nodes,
+          pos_keep,
+        );
+        curr_new_pos.copy_from_slice(next_new_pos);
+      }
+    }
+
+    for slot in pos.iter_mut() {
+      let rand_leaf = sample_pos(&mut pos_map.rng, pos_map.leaf_max);
+      slot.cmov(&rand_leaf, *slot == DUMMY_POS);
+    }
+  }
+
+  /// Reads `out.len() <= MAP_BATCH_CAP` keys from `self.scratch.keys` across both hash tables
+  /// in one two-phase ORAM wave.
+  fn read_batch_chunk(&mut self, out: &mut [OOption<V>]) {
+    let m = out.len();
+    let total = 2 * m;
+    let Self { table_size, table, hash_builders, scratch, .. } = self;
+    assume!(unsafe: m > 0);
+    assume!(unsafe: m <= MAP_BATCH_CAP);
+    assume!(unsafe: scratch.keys.len() >= m);
+    assume!(unsafe: scratch.buckets.len() >= total);
+    assume!(unsafe: scratch.packed.len() >= m);
+    assume!(unsafe: scratch.sorted_cids.len() >= m);
+    assume!(unsafe: scratch.sorted_keys.len() >= total);
+    assume!(unsafe: scratch.ord.len() >= total);
+    assume!(unsafe: scratch.pos.len() >= total);
+    assume!(unsafe: scratch.new_pos.len() >= total);
+    assume!(unsafe: scratch.sorted_oram_keys.len() >= total);
+    assume!(unsafe: scratch.keep.len() >= total);
+    assume!(unsafe: scratch.hits.len() >= m);
+    // `Bucket<K, V>` (`#[repr(C)]`: `[bool; 4]` + `align(8)` `[InlineElement<K, V>; 4]`) is >= 40 B (`OramData::Single`).
+    assume!(unsafe: core::mem::size_of::<Bucket<K, V>>() > 32);
+
+    let leaf_max = match &table.data {
+      OramData::Single(oram) => oram.max_n,
+      OramData::Chunk64(_) => unreachable!("Bucket<K, V> always exceeds 32 bytes"),
+    };
+
+    seq!(W in 0..2 {{
+      #[allow(clippy::erasing_op, clippy::identity_op)] // False positives due to the seq! macro.
+      let base = W * m;
+      for (j, &key) in scratch.keys[..m].iter().enumerate() {
+        let h = Self::hash_bucket(&hash_builders[W], *table_size, &key);
+        scratch.packed[j] = ((h as u64) << 32) | (j as u64);
+        scratch.sorted_keys[base + j] = key;
+        scratch.new_pos[base + j] = sample_pos(&mut table.rng, leaf_max);
+      }
+      bitonic_payload_sort(&mut scratch.packed[..m], &mut scratch.sorted_keys[base..base + m]);
+      for j in 0..m {
+        let p = scratch.packed[j];
+        let cid = (p >> 32) as usize;
+        scratch.sorted_cids[j] = cid;
+        scratch.ord[base + j] = p as u32;
+        #[allow(clippy::identity_op)]
+        {
+          scratch.sorted_oram_keys[base + j] = ((cid << 1) | W) as DefaultKey;
+        }
+      }
+      Self::access_pos_batch(&mut table.pos_map[W], scratch, base, m);
+    }});
+
+    let buckets = &mut scratch.buckets[..total];
+    let sorted_keys = &scratch.sorted_keys[..total];
+    let ord = &mut scratch.ord[..total];
+    let pos = &mut scratch.pos[..total];
+    let new_pos = &scratch.new_pos[..total];
+    let sorted_oram_keys = &scratch.sorted_oram_keys[..total];
+    let keep = &mut scratch.keep[..total];
+    let hits = &mut scratch.hits[..m];
+    let OramData::Single(oram) = &mut table.data else {
+      unreachable!("Bucket<K, V> always exceeds 32 bytes")
+    };
+    oram.batch_read_and_remove(&mut table.rng, pos, sorted_oram_keys, buckets, keep);
+
+    for (j, slot) in out.iter_mut().enumerate() {
+      slot.value = V::default();
+      slot.is_some = buckets[j].read_if_exists(sorted_keys[j], &mut slot.value);
+    }
+    bitonic_payload_sort(&mut ord[..m], out);
+
+    for (j, slot) in hits.iter_mut().enumerate() {
+      slot.value = V::default();
+      slot.is_some = buckets[m + j].read_if_exists(sorted_keys[m + j], &mut slot.value);
+    }
+    bitonic_payload_sort(&mut ord[m..total], hits);
+    for (slot, hit) in out.iter_mut().zip(hits.iter()) {
+      slot.value.cmov(&hit.value, hit.is_some);
+      slot.is_some |= hit.is_some;
+    }
+
+    oram.batch_write_back(new_pos, sorted_oram_keys, buckets, keep);
   }
 
   // UNDONE(git-33): add efficient upsert function (inserts if not present, updates if present)
@@ -470,6 +753,35 @@ mod tests {
       map.write(i, updated);
       assert!(map.get(i, &mut out));
       assert_eq!(out, updated);
+    }
+  }
+
+  #[test]
+  fn test_unsorted_map_get_batch() {
+    for &(cap, fill) in &[(600usize, 600usize), (4096usize, 300usize)] {
+      let mut map: UnsortedMap<u32, u32> = UnsortedMap::new(cap);
+      for i in 0..fill as u32 {
+        map.insert(i, i * 13 + 5);
+      }
+      for &b in &[600usize, 128usize, 600usize] {
+        let q: Vec<u32> = (0..b)
+          .map(|i| match i % 5 {
+            0 => (fill + i) as u32,
+            1 => ((i / 5) % fill) as u32,
+            _ => (i % fill) as u32,
+          })
+          .collect();
+        let mut out = vec![OOption::default(); b];
+        map.get_batch_into(&mut out, |i| q[i]);
+        for (i, &key) in q.iter().enumerate() {
+          if (key as usize) < fill {
+            assert!(out[i].is_some, "cap={cap} b={b} i={i}");
+            assert_eq!(out[i].value, key * 13 + 5);
+          } else {
+            assert!(!out[i].is_some, "cap={cap} b={b} i={i}");
+          }
+        }
+      }
     }
   }
 

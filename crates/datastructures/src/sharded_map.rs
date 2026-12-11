@@ -307,11 +307,7 @@ where
       self.pool.exec_all(|map, pid| {
         let keys = keys_buf.shard(pid);
         let out = out_buf.shard_mut(pid);
-        for (entry, slot) in keys.iter().zip(out.iter_mut()) {
-          let mut val = V::default();
-          let is_some = map.get(entry.key, &mut val);
-          *slot = OOption::new(val, is_some);
-        }
+        map.get_batch_into(out, |i| keys[i].key);
       });
     }
 

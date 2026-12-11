@@ -11,7 +11,8 @@ use rostl_primitives::{
 };
 
 use crate::heap_tree::HeapTree;
-use crate::prelude::{DefaultKey, PositionType, DUMMY_POS};
+use crate::prelude::{sample_pos, DefaultKey, PositionType, DUMMY_POS};
+use rand_chacha::ChaCha12Rng;
 
 /// Trait bound for ORAM block identifiers.
 pub trait OramKey: Cmov + Pod + PartialEq + Copy + Default + std::fmt::Debug {}
@@ -24,6 +25,11 @@ pub const S: usize = 20;
 const EVICTIONS_PER_OP: usize = 2; // Evictions per operations
 /// Maximum supported ORAM tree height (`PositionType` is 32-bit, so `max_n <= 2^32`, `h <= 33`).
 const MAX_HEIGHT: usize = 33;
+/// Number of upcoming batch items whose tree-paths are software-prefetched
+/// ahead into L1 cache in `batch_read_and_remove` and `batch_write_back`.
+/// Chosen via empirical sweep (`{0..10, 12, 16, 20, 26}`): `6` covers DRAM latency while
+/// fitting in L1D on large `544 B` buckets (`>=9` regresses `(8, 56)` via L1D thrashing).
+const BATCH_LOOKAHEAD: usize = 6;
 
 /// A block in the ORAM tree
 /// # Invariants
@@ -253,19 +259,39 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     #[cfg(target_arch = "x86_64")]
     {
       let plen = self.path_len(pos);
-      for depth in 14..plen {
-        let ptr = (self.tree.get_path_at_depth(depth, pos) as *const Bucket<V, K>).cast::<i8>();
-        unsafe { core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr) };
+      let bucket_bytes = core::mem::size_of::<Bucket<V, K>>();
+      for depth in 12..plen {
+        let base = (self.tree.get_path_at_depth(depth, pos) as *const Bucket<V, K>).cast::<i8>();
+        for off in (0..bucket_bytes).step_by(64) {
+          unsafe {
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(base.add(off))
+          };
+        }
       }
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = pos;
+  }
+
+  /// Prefetches tree buckets along wrapped `pos` into L1 cache.
+  #[inline(always)]
+  pub fn prefetch_leaf(&self, pos: PositionType) {
+    self.prefetch_path(self.wrap_pos(pos));
   }
 
   /// Scans the stash and the tree path `pos` in-place, reading and removing `key` into `ret` if found.
   #[inline]
-  fn read_and_remove_on_path(&mut self, pos: PositionType, key: K, ret: &mut V) -> bool {
+  fn read_and_remove_on_path<const PREFETCH: bool>(
+    &mut self,
+    pos: PositionType,
+    key: K,
+    ret: &mut V,
+  ) -> bool {
     assume!(unsafe: self.stash.len() == S);
     let plen = self.path_len(pos);
-    self.prefetch_path(pos);
+    if PREFETCH {
+      self.prefetch_path(pos);
+    }
     let mut rv = false;
     read_and_remove_slice(&mut self.stash, key, ret, &mut rv);
     for depth in 0..plen {
@@ -273,6 +299,28 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
       read_and_remove_slice(&mut bucket.0, key, ret, &mut rv);
     }
     rv
+  }
+
+  #[inline(always)]
+  fn prefetch_evict_window(&self, idx: usize) {
+    let max_n = self.max_n;
+    let mut a0 = idx;
+    if a0 >= max_n {
+      a0 = if a0 < (max_n << 1) { a0 - max_n } else { a0 % max_n };
+    }
+    let mut a1 = a0 + 1;
+    a1.cmov(&0, a1 >= max_n);
+    self.prefetch_path(a0 as PositionType);
+    self.prefetch_path(a1 as PositionType);
+  }
+
+  #[inline(always)]
+  fn finish_access(&mut self, pos: PositionType, block: &Block<V, K>) {
+    write_block_to_empty_slot(&mut self.stash, block); // Succeeds due to Inv1.
+    assume!(unsafe: (self.evict_counter as usize) < self.max_n);
+    self.prefetch_evict_window(self.evict_counter as usize);
+    self.evict_once_fast(pos);
+    self.perform_deterministic_evictions();
   }
 
   #[inline]
@@ -472,13 +520,10 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     let pos = self.wrap_pos(pos);
     let masked_new_pos = self.wrap_pos_or_dummy(new_pos);
 
-    let found = self.read_and_remove_on_path(pos, key, ret);
+    let found = self.read_and_remove_on_path::<true>(pos, key, ret);
     let mut to_write = Block { pos: masked_new_pos, key, value: *ret };
     to_write.pos.cmov(&DUMMY_POS, !found);
-    write_block_to_empty_slot(&mut self.stash, &to_write); // Succeeds due to Inv1.
-
-    self.evict_once_fast(pos);
-    self.perform_deterministic_evictions();
+    self.finish_access(pos, &to_write);
 
     found
   }
@@ -510,10 +555,7 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     let mut target_pos = DUMMY_POS;
     target_pos.cmov(&new_pos, found);
 
-    write_block_to_empty_slot(&mut self.stash, &Block { pos: target_pos, key, value: val }); // Succeeds due to Inv1.
-
-    self.evict_once_fast(pos);
-    self.perform_deterministic_evictions();
+    self.finish_access(pos, &Block { pos: target_pos, key, value: val });
 
     found
   }
@@ -547,10 +589,7 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
 
     let found = self.remove_on_wrapped_path(pos, key);
 
-    write_block_to_empty_slot(&mut self.stash, &Block { pos: masked_new_pos, key, value: val }); // Succeeds due to Inv1.
-
-    self.evict_once_fast(pos);
-    self.perform_deterministic_evictions();
+    self.finish_access(pos, &Block { pos: masked_new_pos, key, value: val });
 
     found
   }
@@ -584,17 +623,94 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     let masked_new_pos = self.wrap_pos_or_dummy(new_pos);
 
     let mut val = V::default();
-    let found = self.read_and_remove_on_path(pos, key, &mut val);
+    let found = self.read_and_remove_on_path::<true>(pos, key, &mut val);
     let (keep, rv) = update_func(&mut val);
 
     let mut target_pos = DUMMY_POS;
     target_pos.cmov(&masked_new_pos, keep);
-    write_block_to_empty_slot(&mut self.stash, &Block { pos: target_pos, key, value: val }); // Succeeds due to Inv1.
-
-    self.evict_once_fast(pos);
-    self.perform_deterministic_evictions();
+    self.finish_access(pos, &Block { pos: target_pos, key, value: val });
 
     (found, rv)
+  }
+
+  /// Phase A of deferred batch access: reads and removes `sorted_keys.len()` blocks (with equal
+  /// keys grouped contiguously) into `out_vals`/`out_found` without evicting the accessed paths
+  /// (`self.stash` stays length `S`).
+  ///
+  /// Adjacent duplicate keys and `DUMMY_POS` slots are obliviously redirected to fresh uniform leaf
+  /// paths in `pos`, and duplicate keys inherit the first occurrence's value with `out_found[i] = false`.
+  pub fn batch_read_and_remove(
+    &mut self,
+    rng: &mut ChaCha12Rng,
+    pos: &mut [PositionType],
+    sorted_keys: &[K],
+    out_vals: &mut [V],
+    out_found: &mut [bool],
+  ) {
+    let n = sorted_keys.len();
+    assume!(unsafe: pos.len() == n);
+    assume!(unsafe: out_vals.len() == n);
+    assume!(unsafe: out_found.len() == n);
+    assume!(unsafe: self.stash.len() == S);
+
+    for (i, p) in pos.iter_mut().enumerate() {
+      let dup = (i > 0) & (sorted_keys[i] == sorted_keys[i.saturating_sub(1)]);
+      let rand_p = sample_pos(rng, self.max_n);
+      p.cmov(&rand_p, dup | (*p == DUMMY_POS));
+    }
+    for &p in &pos[..BATCH_LOOKAHEAD.min(n)] {
+      self.prefetch_path(self.wrap_pos(p));
+    }
+    for i in 0..n {
+      if i + BATCH_LOOKAHEAD < n {
+        self.prefetch_path(self.wrap_pos(pos[i + BATCH_LOOKAHEAD]));
+      }
+      assume!(unsafe: (pos[i] as usize) < (self.max_n << 1));
+      let p = self.wrap_pos(pos[i]);
+      out_vals[i] = V::default();
+      let found = self.read_and_remove_on_path::<false>(p, sorted_keys[i], &mut out_vals[i]);
+      let dup = (i > 0) & (sorted_keys[i] == sorted_keys[i.saturating_sub(1)]);
+      if i > 0 {
+        let prev = out_vals[i - 1];
+        out_vals[i].cmov(&prev, dup);
+      }
+      out_found[i] = found & !dup;
+    }
+  }
+
+  /// Phase B of deferred batch access: reinserts blocks (`DUMMY_POS` when `!keep[i]`) using
+  /// 2 deterministic evictions per item and the `S`-slot stash (`Inv1` preserved on exit).
+  pub fn batch_write_back(
+    &mut self,
+    new_pos: &[PositionType],
+    keys: &[K],
+    vals: &[V],
+    keep: &[bool],
+  ) {
+    let n = keys.len();
+    assume!(unsafe: new_pos.len() == n);
+    assume!(unsafe: vals.len() == n);
+    assume!(unsafe: keep.len() == n);
+    assume!(unsafe: self.stash.len() == S);
+
+    for off in 0..BATCH_LOOKAHEAD.min(n) {
+      self.prefetch_evict_window((self.evict_counter as usize) + EVICTIONS_PER_OP * off);
+    }
+    for i in 0..n {
+      if i + BATCH_LOOKAHEAD < n {
+        self.prefetch_evict_window(
+          (self.evict_counter as usize) + EVICTIONS_PER_OP * BATCH_LOOKAHEAD,
+        );
+      }
+      assume!(unsafe: (new_pos[i] as usize) < (self.max_n << 1) || new_pos[i] == DUMMY_POS);
+      let mut target_pos = self.wrap_pos_or_dummy(new_pos[i]);
+      target_pos.cmov(&DUMMY_POS, !keep[i]);
+      let blk = Block { pos: target_pos, key: keys[i], value: vals[i] };
+      while !write_block_to_empty_slot(&mut self.stash, &blk) {
+        self.perform_deterministic_evictions();
+      }
+      self.perform_deterministic_evictions();
+    }
   }
 
   #[cfg(test)]
@@ -819,6 +935,72 @@ mod tests {
     test_circuitoram_repetitive_generic::<100>();
     test_circuitoram_repetitive_generic::<1000>();
     test_circuitoram_repetitive_generic::<1024>();
+  }
+
+  #[test]
+  fn test_circuitoram_batch_defer_writeback() {
+    for &n in &[63usize, 100usize, 128usize] {
+      let mut oram = CircuitORAM::<u64>::new(n);
+      let mut pmap = vec![0 as PositionType; n];
+      let mut rng = rand::rng();
+      for (k, pm) in pmap.iter_mut().enumerate().take(n) {
+        let np = rng.random_range(0..n as PositionType);
+        oram.write_or_insert(0, np, k as u32, k as u64 * 10 + 1);
+        *pm = np;
+      }
+
+      const B: usize = 32;
+      let mut sorted_keys: [u32; B] = core::array::from_fn(|i| ((i * 7) % (n + 16)) as u32);
+      sorted_keys.sort_unstable();
+      let mut pos = [0 as PositionType; B];
+      let mut new_pos = [0 as PositionType; B];
+      let mut keep = [false; B];
+      for (i, &k) in sorted_keys.iter().enumerate() {
+        let live = (k as usize) < n;
+        pos[i] = if live { pmap[k as usize] } else { rng.random_range(0..n as PositionType) };
+        new_pos[i] = rng.random_range(0..n as PositionType);
+        keep[i] = live;
+        if live {
+          pmap[k as usize] = new_pos[i];
+        }
+      }
+
+      let mut c_rng = {
+        use rand::SeedableRng;
+        ChaCha12Rng::from_seed([0u8; 32])
+      };
+      let mut vals = [0u64; B];
+      let mut found = [false; B];
+      oram.batch_read_and_remove(&mut c_rng, &mut pos, &sorted_keys, &mut vals, &mut found);
+      for (i, &k) in sorted_keys.iter().enumerate() {
+        let live = (k as usize) < n;
+        assert_eq!(found[i], live);
+        assert_eq!(vals[i], if live { k as u64 * 10 + 1 } else { 0 });
+      }
+      oram.batch_write_back(&new_pos, &sorted_keys, &vals, &keep);
+
+      // Verify adjacent duplicate-key deduplication + DUMMY_POS handling inside batch_read_and_remove:
+      let dup_keys = [1u32, 1, 1, 5, 5, 9999];
+      let mut dpos = [pmap[1], 0, 0, pmap[5], 0, DUMMY_POS];
+      let dnew: [PositionType; 6] =
+        core::array::from_fn(|_| rng.random_range(0..n as PositionType));
+      pmap[1] = dnew[0];
+      pmap[5] = dnew[3];
+      let mut dvals = [0u64; 6];
+      let mut dfound = [false; 6];
+      oram.batch_read_and_remove(&mut c_rng, &mut dpos, &dup_keys, &mut dvals, &mut dfound);
+      assert_eq!(dfound, [true, false, false, true, false, false]);
+      assert_eq!(dvals, [11, 11, 11, 51, 51, 0]);
+      oram.batch_write_back(&dnew, &dup_keys, &dvals, &dfound);
+
+      assert_eq!(oram.stash.len(), S);
+      assert!(oram.stash.iter().any(Block::is_empty));
+      for (k, &p) in pmap.iter().enumerate() {
+        let mut out = 0;
+        assert!(oram.read(p, p, k as u32, &mut out));
+        assert_eq!(out, k as u64 * 10 + 1);
+      }
+    }
   }
 
   // UNDONE(git-24): Add a test to visualize circuit oram failure probability.
