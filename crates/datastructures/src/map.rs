@@ -25,9 +25,8 @@ use crate::{
   queue::ShortQueue,
 };
 
-// UNDONE(): tune MAP_BATCH_CAP
-/// Maximum map lookups processed per two-phase ORAM batch wave.
-const MAP_BATCH_CAP: usize = 512;
+// Maximum map lookups per two-phase ORAM batch wave (tuned by sweep 64..4096).
+const MAP_BATCH_CAP: usize = 256;
 
 // Size of the insertion queue for deamortized insertions that failed.
 const INSERTION_QUEUE_MAX_SIZE: usize = 10;
