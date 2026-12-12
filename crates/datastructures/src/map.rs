@@ -3,8 +3,6 @@
 use ahash::RandomState;
 use assume::assume;
 use bytemuck::{Pod, Zeroable};
-use rand::{RngCore, SeedableRng};
-use rand_chacha::ChaCha12Rng;
 use rostl_oram::{
   linear_oram::{oblivious_read_index, oblivious_write_index},
   prelude::{sample_pos, DefaultKey, PositionType, DUMMY_POS},
@@ -20,24 +18,43 @@ use rostl_sort::bitonic::bitonic_payload_sort;
 use seq_macro::seq;
 use static_assertions::const_assert;
 
-use crate::{
-  array::{MultiWayArray, OramData},
-  queue::ShortQueue,
-};
+use crate::array::{MultiWayArray, OramData};
 
 // Maximum map lookups per two-phase ORAM batch wave (tuned by sweep 64..4096).
 const MAP_BATCH_CAP: usize = 256;
 
 // Size of the insertion queue for deamortized insertions that failed.
-const INSERTION_QUEUE_MAX_SIZE: usize = 10;
+const INSERTION_QUEUE_MAX_SIZE: usize = 64;
 // Number of deamortized insertions to perform per insertion.
 const DEAMORTIZED_INSERTIONS: usize = 2;
 // Number of elements in each map bucket.
 const BUCKET_SIZE: usize = 4;
 const_assert!(BUCKET_SIZE.is_power_of_two());
-// Total cuckoo hash load factor (0.45 = 9/20) across the two tables of `BUCKET_SIZE` slots.
-const LOAD_FACTOR_NUM: usize = 9;
-const LOAD_FACTOR_DEN: usize = 20;
+// Total cuckoo hash load factor (0.53 = 271/512) across the two tables of `BUCKET_SIZE` slots.
+const LOAD_FACTOR_NUM: usize = 271;
+const LOAD_FACTOR_DEN: usize = 512;
+// Minimum number of buckets per table.
+const MIN_TABLE_SIZE: usize = 1 << 16;
+// ORAM pool size per table bucket (`POOL_SIZE_NUM / POOL_SIZE_DEN`), for tables of at most 2^16,
+// at most 2^20, and more buckets.
+const POOL_SIZE_NUM: [usize; 3] = [6901, 6732, 6586];
+const POOL_SIZE_DEN: usize = 4096;
+
+/// Returns the number of buckets per table and the ORAM pool size for `capacity` keys.
+/// Proved in `proofs/OmapBound/Proofs/PoolB64.lean` (`PoolB64_rust16`).
+fn sizes(capacity: usize) -> (usize, usize) {
+  assert!(capacity <= LOAD_FACTOR_NUM << 24); // The proof covers tables of up to 2^30 buckets.
+  let table_size =
+    (capacity * LOAD_FACTOR_DEN).div_ceil(LOAD_FACTOR_NUM * 2 * BUCKET_SIZE).max(MIN_TABLE_SIZE);
+  let pool_per_bucket = if table_size <= 1 << 16 {
+    POOL_SIZE_NUM[0]
+  } else if table_size <= 1 << 20 {
+    POOL_SIZE_NUM[1]
+  } else {
+    POOL_SIZE_NUM[2]
+  };
+  (table_size, (pool_per_bucket * table_size).div_ceil(POOL_SIZE_DEN))
+}
 
 use std::hash::Hash;
 
@@ -75,6 +92,8 @@ where
   V: Cmov + Pod,
 {
   is_valid: [bool; BUCKET_SIZE],
+  // Whether the key of each slot was already tried in table 1.
+  tried: [bool; BUCKET_SIZE],
   elements: [InlineElement<K, V>; BUCKET_SIZE],
 }
 unsafe impl<K: OHash, V: Cmov + Pod> Pod for Bucket<K, V> {}
@@ -132,36 +151,136 @@ where
     found
   }
 
-  /// Inserts `element` into the first empty slot if available, or evicts slot `randidx` into
-  /// `element` using a uniform constant-time scan when `real == true`.
-  /// When `real == false`, leaves the bucket unchanged and returns `true`.
-  /// # Preconditions
-  /// * `randidx < BUCKET_SIZE`
+  /// Inserts `element` into the first empty slot if available. Otherwise, if `element` was
+  /// already tried, swaps it with the first element that was not, which is then tried instead.
+  /// When `real == false`, leaves the bucket unchanged.
   /// # Returns
-  /// * `true` - if inserted into an empty slot (or `real == false`)
-  /// * `false` - if an element was evicted from `randidx`
+  /// * `true` - if inserted into an empty slot
+  /// * `false` - otherwise (`element` is then the swapped out element, if any)
   #[inline]
-  fn insert_or_evict(
+  #[allow(clippy::needless_bitwise_bool)]
+  fn insert_or_swap(
     &mut self,
     real: bool,
-    randidx: usize,
     element: &mut InlineElement<K, V>,
+    tried: &mut bool,
   ) -> bool {
-    assume!(unsafe: randidx < BUCKET_SIZE);
     let mut has_empty = false;
-    let mut target_idx = randidx;
+    let mut has_untried = false;
+    let mut target_idx = 0;
+    // Scans backwards so the lowest index wins: the first empty slot, else the first untried one.
     for i in (0..BUCKET_SIZE).rev() {
       let empty = self.is_empty(i);
+      let untried = !empty & !self.tried[i];
       has_empty |= empty;
-      target_idx.cmov(&i, empty);
+      has_untried |= untried;
+      target_idx.cmov(&i, empty | (untried & !has_empty));
     }
+    let write = real & (has_empty | (*tried & has_untried));
     for i in 0..BUCKET_SIZE {
-      #[allow(clippy::needless_bitwise_bool)]
-      let hit = real & (i == target_idx);
+      let hit = write & (i == target_idx);
       self.is_valid[i].cmov(&true, hit);
       cswap(&mut self.elements[i], element, hit);
+      cswap(&mut self.tried[i], tried, hit);
     }
-    !real | has_empty
+    real & has_empty
+  }
+}
+
+// Timestamp of a parked element, which stays in the insertion queue but is never popped.
+const PARKED: usize = usize::MAX;
+
+/// The insertion queue: elements not yet placed in a table, popped in FIFO order.
+/// # Invariant
+/// * `timestamps[i]` is 0 if slot `i` is empty, `PARKED` if it is parked, and otherwise twice the
+///   push number of its element, plus 1 if the element was already tried in table 1.
+#[derive(Debug)]
+struct InsertionQueue<K, V>
+where
+  K: OHash,
+  V: Cmov + Pod,
+{
+  timestamps: [usize; INSERTION_QUEUE_MAX_SIZE],
+  elements: [InlineElement<K, V>; INSERTION_QUEUE_MAX_SIZE],
+  // Number of non-empty slots
+  size: usize,
+  // Number of pushes so far
+  pushes: usize,
+}
+
+#[allow(clippy::needless_bitwise_bool)]
+impl<K, V> InsertionQueue<K, V>
+where
+  K: OHash + Default,
+  V: Cmov + Pod + Default,
+{
+  fn new() -> Self {
+    Self {
+      timestamps: [0; INSERTION_QUEUE_MAX_SIZE],
+      elements: [InlineElement::default(); INSERTION_QUEUE_MAX_SIZE],
+      size: 0,
+      pushes: 0,
+    }
+  }
+
+  /// Pushes `element` into an empty slot if `real`, as a parked element if `parked`.
+  fn maybe_push(&mut self, real: bool, element: InlineElement<K, V>, tried: bool, parked: bool) {
+    debug_assert!(!real | (self.size < INSERTION_QUEUE_MAX_SIZE));
+    self.pushes += 1;
+    let mut stamp = (self.pushes << 1) | usize::from(tried);
+    stamp.cmov(&PARKED, parked);
+    let mut inserted = !real;
+    for i in 0..INSERTION_QUEUE_MAX_SIZE {
+      let choice = !inserted & (self.timestamps[i] == 0);
+      self.timestamps[i].cmov(&stamp, choice);
+      self.elements[i].cmov(&element, choice);
+      inserted |= choice;
+    }
+    self.size += usize::from(real);
+  }
+
+  /// Pops the oldest element that is not parked, if any, into `out`.
+  /// # Returns
+  /// * `(popped, tried)` - whether an element was popped, and whether it was already tried
+  fn pop(&mut self, out: &mut InlineElement<K, V>) -> (bool, bool) {
+    let mut oldest = PARKED;
+    for &stamp in &self.timestamps {
+      oldest.cmov(&stamp, (stamp != 0) & (stamp < oldest));
+    }
+    let popped = oldest != PARKED;
+    for i in 0..INSERTION_QUEUE_MAX_SIZE {
+      let choice = popped & (self.timestamps[i] == oldest);
+      out.cmov(&self.elements[i], choice);
+      self.timestamps[i].cmov(&0, choice);
+    }
+    self.size -= usize::from(popped);
+    (popped, (oldest & 1) == 1)
+  }
+
+  /// Reads the value of `key` into `ret` if the queue holds `key`.
+  /// # Returns
+  /// * `true` - if `key` was found
+  fn read_if_exists(&self, key: K, ret: &mut V) -> bool {
+    let mut found = false;
+    for i in 0..INSERTION_QUEUE_MAX_SIZE {
+      let choice = (self.timestamps[i] != 0) & (self.elements[i].key == key);
+      ret.cmov(&self.elements[i].value, choice);
+      found |= choice;
+    }
+    found
+  }
+
+  /// Replaces the value of `element.key` with `element.value` if `real` and the queue holds it.
+  /// # Returns
+  /// * `true` - if a replacement happened
+  fn update_if_exists(&mut self, real: bool, element: InlineElement<K, V>) -> bool {
+    let mut updated = false;
+    for i in 0..INSERTION_QUEUE_MAX_SIZE {
+      let choice = real & (self.timestamps[i] != 0) & (self.elements[i].key == element.key);
+      self.elements[i].value.cmov(&element.value, choice);
+      updated |= choice;
+    }
+    updated
   }
 }
 
@@ -235,9 +354,7 @@ where
   /// The hasher used to hash keys
   hash_builders: [RandomState; 2],
   /// The insertion queue
-  insertion_queue: ShortQueue<InlineElement<K, V>, INSERTION_QUEUE_MAX_SIZE>,
-  /// Inline PRNG to avoid thread-local RNG lookups on every eviction
-  rng: ChaCha12Rng,
+  insertion_queue: InsertionQueue<K, V>,
   /// Reusable batch scratch buffers
   scratch: Scratch<K, V>,
 }
@@ -248,20 +365,18 @@ where
   V: Cmov + Pod + Default + std::fmt::Debug,
 {
   /// Creates a new `UnsortedMap` with the given capacity `capacity`.
+  /// # Panics
+  /// * If `capacity` is larger than the sizes covered by the proof (see `sizes`).
   pub fn new(capacity: usize) -> Self {
     debug_assert!(capacity > 0);
-    // For total load factor 0.45 (9/20) across 2 tables * BUCKET_SIZE slots:
-    // table_size = ceil(capacity / (0.45 * 2 * BUCKET_SIZE))
-    let table_size =
-      (capacity * LOAD_FACTOR_DEN).div_ceil(LOAD_FACTOR_NUM * 2 * BUCKET_SIZE).max(2);
+    let (table_size, pool_size) = sizes(capacity);
     Self {
       size: 0,
       _capacity: capacity,
       table_size,
-      table: MultiWayArray::new_with_max_elements(table_size, (table_size * 3).div_ceil(2)),
+      table: MultiWayArray::new_with_max_elements(table_size, pool_size),
       hash_builders: [RandomState::new(), RandomState::new()],
-      insertion_queue: ShortQueue::new(),
-      rng: ChaCha12Rng::from_os_rng(),
+      insertion_queue: InsertionQueue::new(),
       scratch: Scratch::default(),
     }
   }
@@ -275,22 +390,6 @@ where
   #[inline(always)]
   fn hash_key<const TABLE: usize>(&self, key: &K) -> usize {
     Self::hash_bucket(&self.hash_builders[TABLE], self.table_size, key)
-  }
-
-  #[inline(always)]
-  fn read_from_queue(
-    queue: &ShortQueue<InlineElement<K, V>, INSERTION_QUEUE_MAX_SIZE>,
-    key: K,
-    ret: &mut V,
-  ) -> bool {
-    let mut found = false;
-    for element in &queue.elements.data {
-      #[allow(clippy::needless_bitwise_bool)]
-      let found_local = !element.is_empty() & (element.value.key == key);
-      ret.cmov(&element.value.value, found_local);
-      found |= found_local;
-    }
-    found
   }
 
   /// Tries to get a value from the map.
@@ -309,7 +408,7 @@ where
       found |= bucket.read_if_exists(key, ret);
     }
 
-    found |= Self::read_from_queue(&self.insertion_queue, key, ret);
+    found |= self.insertion_queue.read_if_exists(key, ret);
     found
   }
 
@@ -332,43 +431,49 @@ where
       }
       self.read_batch_chunk(out_chunk);
       for (&key, slot) in self.scratch.keys[..m].iter().zip(out_chunk.iter_mut()) {
-        slot.is_some |= Self::read_from_queue(&self.insertion_queue, key, &mut slot.value);
+        slot.is_some |= self.insertion_queue.read_if_exists(key, &mut slot.value);
       }
     }
   }
 
-  /// Tries to insert an element into some of the hash tables, in case of collisions, the element is replaced.
+  /// Tries to insert an element into table 0, then into table 1. Each key is tried in table 1
+  /// at most once: a tried key swaps places with an untried key of its table-0 bucket instead.
   /// # Returns
-  /// * `true` if it was possible to insert into an empty slot or `real == false`.
-  /// * `false` if the element was replaced and therefore the new element value needs to be inserted into the insertion queue.
-  fn try_insert_entry(&mut self, real: bool, element: &mut InlineElement<K, V>) -> bool {
+  /// * `(done, stuck)`: `done` if the element was inserted or `real == false`; `stuck` if it was
+  ///   already tried and its table-0 bucket holds only tried keys, so it can only be parked.
+  #[allow(clippy::needless_bitwise_bool)]
+  fn try_insert_entry(
+    &mut self,
+    real: bool,
+    element: &mut InlineElement<K, V>,
+    tried: &mut bool,
+  ) -> (bool, bool) {
     let mut done = !real;
+    let hash = self.hash_key::<0>(&element.key);
+    self.table.update_subarray(0, hash, |bucket| {
+      done |= bucket.insert_or_swap(real, element, tried);
+      (!bucket.is_all_empty(), ())
+    });
 
-    seq!(INDEX_REV in 0..2 {{
-      #[allow(clippy::identity_op, clippy::eq_op)] // False positives due to the seq! macro.
-      const INDEX: usize = 1 - INDEX_REV;
-
-      let hash = self.hash_key::<INDEX>(&element.key);
-      let randidx = (self.rng.next_u32() as usize) & (BUCKET_SIZE - 1);
-      self.table.update_subarray(INDEX, hash, |bucket| {
-        let inserted = bucket.insert_or_evict(!done, randidx, element);
-        done |= inserted;
-        (!bucket.is_all_empty(), ())
-      });
-    }});
-    done
+    let stuck = !done & *tried;
+    // Every key in table 1 is tried, so table 1 never swaps.
+    *tried = true;
+    let hash = self.hash_key::<1>(&element.key);
+    self.table.update_subarray(1, hash, |bucket| {
+      done |= bucket.insert_or_swap(!done & !stuck, element, tried);
+      (!bucket.is_all_empty(), ())
+    });
+    (done, stuck)
   }
 
   /// Deamortizes the insertion queue by trying to insert elements into the tables.
   pub fn deamortize_insertion_queue(&mut self) {
     for _ in 0..DEAMORTIZED_INSERTIONS {
       let mut element = InlineElement::default();
-      let real = self.insertion_queue.size > 0;
-
-      // Use FIFO order so we don't get stuck in a loop in the random graph of cuckoo hashing.
-      self.insertion_queue.maybe_pop(real, &mut element);
-      let has_pending_element = !self.try_insert_entry(real, &mut element);
-      self.insertion_queue.maybe_push(has_pending_element, element);
+      // FIFO order, which the proof of the queue size assumes.
+      let (real, mut tried) = self.insertion_queue.pop(&mut element);
+      let (done, stuck) = self.try_insert_entry(real, &mut element, &mut tried);
+      self.insertion_queue.maybe_push(!done, element, tried, stuck);
     }
   }
 
@@ -388,7 +493,7 @@ where
   pub fn insert_cond(&mut self, key: K, value: V, real: bool) {
     // UNDONE(git-32): Recover in case the insertion queue is full.
     assert!(self.insertion_queue.size < INSERTION_QUEUE_MAX_SIZE);
-    self.insertion_queue.maybe_push(real, InlineElement { key, value });
+    self.insertion_queue.maybe_push(real, InlineElement { key, value }, false, false);
     self.deamortize_insertion_queue();
     self.size.cmov(&(self.size + 1), real);
   }
@@ -412,12 +517,7 @@ where
     });
 
     // Tries to get the element from the deamortization queue:
-    for element in &mut self.insertion_queue.elements.data {
-      #[allow(clippy::needless_bitwise_bool)]
-      let choice = !updated & !element.is_empty() & (element.value.key == key);
-      element.value.value.cmov(&value, choice);
-      updated |= choice;
-    }
+    updated |= self.insertion_queue.update_if_exists(!updated, InlineElement { key, value });
 
     assert!(updated);
   }
@@ -713,7 +813,7 @@ mod tests {
   fn test_full_map_power_of_two_buckets() {
     const CAP: usize = 920;
     let mut map: UnsortedMap<u32, u32> = UnsortedMap::new(CAP);
-    assert_eq!(map.table_size, 256);
+    assert_eq!(map.table_size, MIN_TABLE_SIZE);
     for i in 0..CAP as u32 {
       map.insert(i, i * 5 + 1);
     }
@@ -782,6 +882,83 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn test_sizes() {
+    // Values of `designB64_rust16` in proofs/spec_tests/ExamplesPoolB64.lean.
+    assert_eq!(sizes(1), (65536, 110416));
+    assert_eq!(sizes(277504), (65536, 110416));
+    assert_eq!(sizes(277505), (65537, 107714));
+    assert_eq!(sizes(4440065), ((1 << 20) + 1, 1686018));
+    assert_eq!(sizes(271 << 24), (1 << 30, 1726480384));
+  }
+
+  #[test]
+  fn test_swap_and_park() {
+    // One bucket per table: keys 0..4 fill table 0 and keys 4..8 fill table 1. Keys 8 and 9 then
+    // swap out the keys of table 0 until every key there is tried, and the last two are parked.
+    let mut map: UnsortedMap<u32, u32> = UnsortedMap {
+      size: 0,
+      _capacity: 10,
+      table_size: 1,
+      table: MultiWayArray::new_with_max_elements(1, 2),
+      hash_builders: [RandomState::new(), RandomState::new()],
+      insertion_queue: InsertionQueue::new(),
+      scratch: Scratch::default(),
+    };
+    for key in 0..10 {
+      map.insert(key, key + 100);
+    }
+    for _ in 0..4 {
+      map.insert_cond(0, 0, false);
+    }
+    assert_eq!(map.insertion_queue.size, 2);
+    map.write(2, 7);
+    for key in 0..10 {
+      let mut value = 0;
+      assert!(map.get(key, &mut value));
+      assert_eq!(value, if key == 2 { 7 } else { key + 100 });
+    }
+  }
+
+  #[test]
+  fn test_insertion_queue() {
+    let mut queue: InsertionQueue<u32, u32> = InsertionQueue::new();
+    let element = |key| InlineElement { key, value: key + 100 };
+    queue.maybe_push(true, element(1), false, false);
+    queue.maybe_push(true, element(2), true, true);
+    queue.maybe_push(false, element(9), false, false);
+    queue.maybe_push(true, element(3), true, false);
+    assert_eq!(queue.size, 3);
+    let mut value = 0;
+    assert!(queue.read_if_exists(2, &mut value));
+    assert_eq!(value, 102);
+    assert!(!queue.read_if_exists(9, &mut value));
+
+    let mut out = InlineElement::default();
+    assert_eq!(queue.pop(&mut out), (true, false));
+    assert_eq!(out.key, 1);
+    assert_eq!(queue.pop(&mut out), (true, true));
+    assert_eq!(out.key, 3);
+    // Only the parked element is left: nothing is popped.
+    assert!(!queue.pop(&mut out).0);
+    assert_eq!(out.key, 3);
+    assert_eq!(queue.size, 1);
+  }
+
+  #[test]
+  #[cfg_attr(debug_assertions, ignore = "slow in debug builds")]
+  fn test_full_capacity_smallest_table() {
+    let cap = LOAD_FACTOR_NUM << 10;
+    let mut map: UnsortedMap<u32, u32> = UnsortedMap::new(cap);
+    assert_eq!(map.table_size, MIN_TABLE_SIZE);
+    for i in 0..cap as u32 {
+      map.insert(i, i);
+    }
+    let mut out = vec![OOption::default(); cap];
+    map.get_batch_into(&mut out, |i| i as u32);
+    assert!(out.iter().enumerate().all(|(i, slot)| slot.is_some && slot.value == i as u32));
   }
 
   // UNDONE(git-34): Add further tests for the map.
