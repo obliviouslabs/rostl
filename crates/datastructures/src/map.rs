@@ -4,6 +4,7 @@ use ahash::RandomState;
 use assume::assume;
 use bytemuck::{Pod, Zeroable};
 use rostl_oram::{
+  circuit_oram::CircuitORAM,
   linear_oram::{oblivious_read_index, oblivious_write_index},
   prelude::{sample_pos, DefaultKey, PositionType, DUMMY_POS},
   recursive_oram::{InternalNode, RecursivePositionMap, LEVELN_BITS, MASKN},
@@ -22,6 +23,9 @@ use crate::array::{MultiWayArray, OramData};
 
 // Maximum map lookups per two-phase ORAM batch wave (tuned by sweep 64..4096).
 const MAP_BATCH_CAP: usize = 256;
+
+// Minimum key + value size for the indirect layout
+const INDIRECT_MIN_ENTRY_BYTES: usize = 36;
 
 // Size of the insertion queue for deamortized insertions that failed.
 const INSERTION_QUEUE_MAX_SIZE: usize = 64;
@@ -135,34 +139,16 @@ where
     !any
   }
 
-  /// Replaces the value of a Key, if:
-  ///  1) `real`
-  ///  2) the bucket has a valid element with the same key as `element`
-  /// # Returns
-  /// * `true` - if a replacement happened (including if it was with the same value)
-  /// * `false` - otherwise (including if the element is empty)
-  fn update_if_exists(&mut self, real: bool, element: InlineElement<K, V>) -> bool {
-    let mut updated = false;
-    for i in 0..BUCKET_SIZE {
-      #[allow(clippy::needless_bitwise_bool)]
-      let choice = real & !self.is_empty(i) & (self.elements[i].key == element.key);
-      self.elements[i].value.cmov(&element.value, choice);
-      updated |= choice;
-    }
-    updated
-  }
-
-  /// Reads the value of `key` into `ret` if a valid slot matches `key`.
-  /// # Returns
-  /// * `true` - if a matching valid element was found
-  /// * `false` - otherwise
-  fn read_if_exists(&self, key: K, ret: &mut V) -> bool {
+  /// Calls `f(slot, hit)` on every slot, where `hit` marks the live entry for `key`.
+  /// # Requirements
+  /// * `f` must be constant-time in `hit` (use `cmov`, never branch on it).
+  fn access(&mut self, key: K, mut f: impl FnMut(&mut V, bool)) -> bool {
     let mut found = false;
     for i in 0..BUCKET_SIZE {
       #[allow(clippy::needless_bitwise_bool)]
-      let choice = !self.is_empty(i) & (self.elements[i].key == key);
-      ret.cmov(&self.elements[i].value, choice);
-      found |= choice;
+      let hit = !self.is_empty(i) & (self.elements[i].key == key);
+      f(&mut self.elements[i].value, hit);
+      found |= hit;
     }
     found
   }
@@ -273,47 +259,33 @@ where
     (popped, (oldest & 1) == 1)
   }
 
-  /// Reads the value of `key` into `ret` if the queue holds `key`.
-  /// # Returns
-  /// * `true` - if `key` was found
-  fn read_if_exists(&self, key: K, ret: &mut V) -> bool {
+  /// Calls `f(value, hit)` on every slot, where `hit` marks the entry for `key`.
+  /// # Requirements
+  /// * `f` must be constant-time in `hit` (use `cmov`, never branch on it).
+  fn access(&mut self, key: K, mut f: impl FnMut(&mut V, bool)) -> bool {
     let mut found = false;
     for i in 0..INSERTION_QUEUE_MAX_SIZE {
-      let choice = (self.timestamps[i] != 0) & (self.elements[i].key == key);
-      ret.cmov(&self.elements[i].value, choice);
-      found |= choice;
+      let hit = (self.timestamps[i] != 0) & (self.elements[i].key == key);
+      f(&mut self.elements[i].value, hit);
+      found |= hit;
     }
     found
-  }
-
-  /// Replaces the value of `element.key` with `element.value` if `real` and the queue holds it.
-  /// # Returns
-  /// * `true` - if a replacement happened
-  fn update_if_exists(&mut self, real: bool, element: InlineElement<K, V>) -> bool {
-    let mut updated = false;
-    for i in 0..INSERTION_QUEUE_MAX_SIZE {
-      let choice = real & (self.timestamps[i] != 0) & (self.elements[i].key == element.key);
-      self.elements[i].value.cmov(&element.value, choice);
-      updated |= choice;
-    }
-    updated
   }
 }
 
 /// Reusable batch scratch buffers for `UnsortedMap`.
 #[derive(Debug, Default)]
 struct Scratch<K: OHash, V: Cmov + Pod> {
-  keys: Vec<K>,
   buckets: Vec<Bucket<K, V>>,
   packed: Vec<u64>,        // `(bucket_idx << 32) | orig_idx` sort keys
   sorted_cids: Vec<usize>, // sorted cuckoo bucket indices
   sorted_keys: Vec<K>,
-  ord: Vec<u32>, // original query indices for un-routing
+  ord: Vec<u64>, // (original query index << 32) | fresh payload leaf, if any
   pos: Vec<PositionType>,
   new_pos: Vec<PositionType>,
   sorted_oram_keys: Vec<DefaultKey>, // `(cid << 1) | table`
   keep: Vec<bool>,                   // also split as `(pos_keep, pos_found)` in `access_pos_batch`
-  hits: Vec<OOption<V>>,             // table-1 results before un-routing
+  hits: Vec<OOption<V>>,             // one result per probe, merged in input order
   curr_new_pos: Vec<PositionType>,
   next_new_pos: Vec<PositionType>,
   sorted_curr_keys: Vec<DefaultKey>,
@@ -322,9 +294,8 @@ struct Scratch<K: OHash, V: Cmov + Pod> {
 
 impl<K: OHash + Default, V: Cmov + Pod + Default> Scratch<K, V> {
   fn ensure(&mut self, m: usize, has_pos_levels: bool) {
-    if self.keys.len() < m {
+    if self.packed.len() < m {
       let total = 2 * m;
-      self.keys.resize(m, K::default());
       self.buckets.resize(total, Bucket::default());
       self.packed.resize(m, 0);
       self.sorted_cids.resize(m, 0);
@@ -334,7 +305,7 @@ impl<K: OHash + Default, V: Cmov + Pod + Default> Scratch<K, V> {
       self.new_pos.resize(total, 0 as PositionType);
       self.sorted_oram_keys.resize(total, 0 as DefaultKey);
       self.keep.resize(total, false);
-      self.hits.resize(m, OOption::default());
+      self.hits.resize(total, OOption::default());
       self.curr_new_pos.resize(m, 0 as PositionType);
     }
     if has_pos_levels && self.nodes.len() < m {
@@ -343,6 +314,12 @@ impl<K: OHash + Default, V: Cmov + Pod + Default> Scratch<K, V> {
       self.nodes.resize(m, InternalNode::default());
     }
   }
+}
+
+#[derive(Debug)]
+enum Layout<K: OHash, V: Cmov + Pod> {
+  Inline(UnsortedMapInner<K, V>),
+  Indirect { index: UnsortedMapInner<K, PositionType>, values: CircuitORAM<V, K> },
 }
 
 /// An unsorted map that is oblivious to the access pattern.
@@ -362,9 +339,14 @@ where
   /// Number of elements in the map
   size: usize,
   /// Requested key capacity. The caller must not exceed this limit.
-  _capacity: usize,
-  /// Number of four-slot buckets in each logical table.
-  table_size: usize,
+  capacity: usize,
+  layout: Layout<K, V>,
+  /// Input keys for one batch wave, in caller order.
+  keys: Vec<K>,
+}
+
+#[derive(Debug)]
+struct UnsortedMapInner<K: OHash, V: Cmov + Pod> {
   /// The two tables
   table: MultiWayArray<Bucket<K, V>, 2>,
   /// The hasher used to hash keys
@@ -380,32 +362,24 @@ where
   K: OHash + Default + std::fmt::Debug,
   V: Cmov + Pod + Default + std::fmt::Debug,
 {
+  const INDIRECT: bool = size_of::<K>() + size_of::<V>() >= INDIRECT_MIN_ENTRY_BYTES
+    && size_of::<InlineElement<K, V>>() > size_of::<InlineElement<K, PositionType>>();
+
   /// Creates a new `UnsortedMap` with the given capacity `capacity`.
   /// # Panics
   /// * If `capacity` is larger than the sizes covered by the proof (see `sizes`).
+  /// * If the indirect layout is used and `capacity > u32::MAX`.
   pub fn new(capacity: usize) -> Self {
     debug_assert!(capacity > 0);
-    let (table_size, pool_size) = sizes(capacity);
-    Self {
-      size: 0,
-      _capacity: capacity,
-      table_size,
-      table: MultiWayArray::new_with_max_elements(table_size, pool_size),
-      hash_builders: [RandomState::new(), RandomState::new()],
-      insertion_queue: InsertionQueue::new(),
-      scratch: Scratch::default(),
-    }
-  }
-
-  #[inline(always)]
-  fn hash_bucket(builder: &RandomState, table_size: usize, key: &K) -> usize {
-    let h = builder.hash_one(key);
-    (((h as u128) * (table_size as u128)) >> 64) as usize
-  }
-
-  #[inline(always)]
-  fn hash_key<const TABLE: usize>(&self, key: &K) -> usize {
-    Self::hash_bucket(&self.hash_builders[TABLE], self.table_size, key)
+    let layout = if Self::INDIRECT {
+      Layout::Indirect {
+        index: UnsortedMapInner::new(capacity),
+        values: CircuitORAM::new(capacity),
+      }
+    } else {
+      Layout::Inline(UnsortedMapInner::new(capacity))
+    };
+    Self { size: 0, capacity, layout, keys: Vec::new() }
   }
 
   /// Tries to get a value from the map.
@@ -416,40 +390,140 @@ where
   /// * If the key was found, the value is written to `ret`
   /// * If the key wasn't found, `ret` is not modified
   pub fn get(&mut self, key: K, ret: &mut V) -> bool {
-    let mut found = false;
-    let mut buckets: [Bucket<K, V>; 2] = Default::default();
-    let hashes = [self.hash_key::<0>(&key), self.hash_key::<1>(&key)];
-    self.table.read_all_subarrays(hashes, &mut buckets);
-    for bucket in &buckets {
-      found |= bucket.read_if_exists(key, ret);
+    match &mut self.layout {
+      Layout::Inline(map) => map.read(key, ret),
+      Layout::Indirect { index, values } => {
+        let position = index.refresh(key, values.max_n);
+        Self::read_payload(values, key, position, ret)
+      }
     }
+  }
 
-    found |= self.insertion_queue.read_if_exists(key, ret);
-    found
+  fn read_payload(
+    values: &mut CircuitORAM<V, K>,
+    key: K,
+    (found, old, new): (bool, PositionType, PositionType),
+    ret: &mut V,
+  ) -> bool {
+    let read = values.read(old, new, key, ret);
+    debug_assert_eq!(read, found, "missing map payload");
+    read
   }
 
   /// Reads `out.len()` lookups via two-phase `MultiWayArray` batching over both tables at once.
-  pub fn get_batch_into<F>(&mut self, out: &mut [OOption<V>], mut key_at: F)
-  where
-    F: FnMut(usize) -> K,
-  {
-    let n = out.len();
-    if n == 0 {
-      return;
+  pub fn get_batch_into<F: FnMut(usize) -> K>(&mut self, out: &mut [OOption<V>], mut key_at: F) {
+    for (wave, chunk) in out.chunks_mut(MAP_BATCH_CAP).enumerate() {
+      let start = wave * MAP_BATCH_CAP;
+      self.keys.clear();
+      self.keys.extend((start..start + chunk.len()).map(&mut key_at));
+      self.get_chunk(chunk);
     }
-    let has_pos_levels = self.table.pos_map[0].h > 0 || self.table.pos_map[1].h > 0;
-    self.scratch.ensure(n.min(MAP_BATCH_CAP), has_pos_levels);
-    for (chunk_idx, out_chunk) in out.chunks_mut(MAP_BATCH_CAP).enumerate() {
-      let base_idx = chunk_idx * MAP_BATCH_CAP;
-      let m = out_chunk.len();
-      for (j, slot) in self.scratch.keys[..m].iter_mut().enumerate() {
-        *slot = key_at(base_idx + j);
-      }
-      self.read_batch_chunk(out_chunk);
-      for (&key, slot) in self.scratch.keys[..m].iter().zip(out_chunk.iter_mut()) {
-        slot.is_some |= self.insertion_queue.read_if_exists(key, &mut slot.value);
+  }
+
+  fn get_chunk(&mut self, out: &mut [OOption<V>]) {
+    match &mut self.layout {
+      Layout::Inline(map) => out.copy_from_slice(map.lookup_batch(&self.keys)),
+      Layout::Indirect { index, values } => {
+        // Repeated keys follow the same reverse order as the leaf updates.
+        let positions = index.refresh_batch(&self.keys, values.max_n);
+        for ((slot, &key), position) in
+          out.iter_mut().rev().zip(self.keys.iter().rev()).zip(positions)
+        {
+          slot.value = V::default();
+          slot.is_some = Self::read_payload(values, key, position, &mut slot.value);
+        }
       }
     }
+  }
+
+  /// Deamortizes the insertion queue by trying to insert elements into the tables.
+  pub fn deamortize_insertion_queue(&mut self) {
+    match &mut self.layout {
+      Layout::Inline(map) => map.deamortize_insertion_queue(),
+      Layout::Indirect { index, .. } => index.deamortize_insertion_queue(),
+    }
+  }
+
+  /// Inserts an element into the map. If the insertion doesn't finish, the removed element is inserted into the insertion queue.
+  /// # Preconditions
+  /// * The key is not in the map already.
+  pub fn insert(&mut self, key: K, value: V) {
+    self.insert_cond(key, value, true);
+  }
+
+  /// Conditionally inserts an element into the map obliviously. If the insertion doesn't finish, the removed element is inserted into the insertion queue.
+  /// # Preconditions
+  /// * If `real` is true, the key is not in the map already.
+  /// # Parameters
+  /// * `real` - if true, the insertion is performed, if false, the
+  ///   insertion is a dummy insertion that doesn't modify the logical map.
+  #[allow(clippy::needless_bitwise_bool)]
+  pub fn insert_cond(&mut self, key: K, value: V, real: bool) {
+    match &mut self.layout {
+      Layout::Inline(map) => map.insert_cond(key, value, real),
+      Layout::Indirect { index, values } => {
+        assert!(!real | (self.size < self.capacity), "map capacity exceeded");
+        let old = sample_pos(&mut index.table.rng, values.max_n);
+        let mut leaf = sample_pos(&mut index.table.rng, values.max_n);
+        leaf.cmov(&DUMMY_POS, !real);
+        index.insert_cond(key, leaf, real);
+        // Real keys are new; a dummy inserts nothing, even if the key exists.
+        values.insert(old, leaf, key, value);
+      }
+    }
+    self.size.cmov(&(self.size + 1), real);
+  }
+
+  /// Updates a value that is already in the map.
+  /// # Preconditions
+  /// * The key is in the map.
+  pub fn write(&mut self, key: K, value: V) {
+    match &mut self.layout {
+      Layout::Inline(map) => assert!(map.access(key, |slot, hit| slot.cmov(&value, hit))),
+      Layout::Indirect { index, values } => {
+        let (_, old, new) = index.refresh(key, values.max_n);
+        assert!(values.write(old, new, key, value));
+      }
+    }
+  }
+}
+
+impl<K, V> UnsortedMapInner<K, V>
+where
+  K: OHash + Default + std::fmt::Debug,
+  V: Cmov + Pod + Default + std::fmt::Debug,
+{
+  fn new(capacity: usize) -> Self {
+    let (table_size, pool_size) = sizes(capacity);
+    Self {
+      table: MultiWayArray::new_with_max_elements(table_size, pool_size),
+      hash_builders: [RandomState::new(), RandomState::new()],
+      insertion_queue: InsertionQueue::new(),
+      scratch: Scratch::default(),
+    }
+  }
+
+  /// Read-only lookup over both tables and the queue.
+  fn read(&mut self, key: K, ret: &mut V) -> bool {
+    let hashes = [self.hash_key::<0>(&key), self.hash_key::<1>(&key)];
+    let mut buckets: [Bucket<K, V>; 2] = Default::default();
+    self.table.read_all_subarrays(hashes, &mut buckets);
+    let mut found = false;
+    for bucket in &mut buckets {
+      found |= bucket.access(key, |slot, hit| ret.cmov(slot, hit));
+    }
+    found | self.insertion_queue.access(key, |slot, hit| ret.cmov(slot, hit))
+  }
+
+  #[inline(always)]
+  fn hash_bucket(builder: &RandomState, table_size: usize, key: &K) -> usize {
+    let h = builder.hash_one(key);
+    (((h as u128) * (table_size as u128)) >> 64) as usize
+  }
+
+  #[inline(always)]
+  fn hash_key<const TABLE: usize>(&self, key: &K) -> usize {
+    Self::hash_bucket(&self.hash_builders[TABLE], self.table.len(), key)
   }
 
   /// Tries to insert an element into table 0, then into table 1. Each key is tried in table 1
@@ -482,8 +556,7 @@ where
     (done, stuck)
   }
 
-  /// Deamortizes the insertion queue by trying to insert elements into the tables.
-  pub fn deamortize_insertion_queue(&mut self) {
+  fn deamortize_insertion_queue(&mut self) {
     for _ in 0..DEAMORTIZED_INSERTIONS {
       let mut element = InlineElement::default();
       // FIFO order, which the proof of the queue size assumes.
@@ -493,53 +566,30 @@ where
     }
   }
 
-  /// Inserts an element into the map. If the insertion doesn't finish, the removed element is inserted into the insertion queue.
-  /// # Preconditions
-  /// * The key is not in the map already.
-  pub fn insert(&mut self, key: K, value: V) {
-    self.insert_cond(key, value, true);
-  }
-
-  /// Conditionally inserts an element into the map obliviously. If the insertion doesn't finish, the removed element is inserted into the insertion queue.
-  /// # Preconditions
-  /// * If `real` is true, the key is not in the map already.
-  /// # Parameters
-  /// * `real` - if true, the insertion is performed, if false, the
-  ///   insertion is a dummy insertion that doesn't modify the logical map.
-  pub fn insert_cond(&mut self, key: K, value: V, real: bool) {
+  fn insert_cond(&mut self, key: K, value: V, real: bool) {
     // UNDONE(git-32): Recover in case the insertion queue is full.
     assert!(self.insertion_queue.size < INSERTION_QUEUE_MAX_SIZE);
     self.insertion_queue.maybe_push(real, InlineElement { key, value }, false, false);
     self.deamortize_insertion_queue();
-    self.size.cmov(&(self.size + 1), real);
   }
 
-  /// Updates a value that is already in the map.
-  /// # Preconditions
-  /// * The key is in the map.
-  pub fn write(&mut self, key: K, value: V) {
-    let mut updated = false;
-
-    // Tries to get the element from each table:
-    // seq! does manual loop unrolling in rust. We need it to be able to use the constant INDEX in the hash_key function.
-    seq!(INDEX in 0..2 {
-      let hash = self.hash_key::<INDEX>(&key);
-      self.table.update_subarray(INDEX, hash, |bucket| {
-        let choice = !updated;
-        let updated_local = bucket.update_if_exists(choice, InlineElement { key, value });
-        updated |= updated_local;
+  fn access(&mut self, key: K, mut visit: impl FnMut(&mut V, bool)) -> bool {
+    let mut found = false;
+    // seq! unrolls so WAY is a constant for hash_key.
+    seq!(WAY in 0..2 {
+      let hash = self.hash_key::<WAY>(&key);
+      self.table.update_subarray(WAY, hash, |bucket| {
+        found |= bucket.access(key, &mut visit);
         (!bucket.is_all_empty(), ())
       });
     });
-
-    // Tries to get the element from the deamortization queue:
-    updated |= self.insertion_queue.update_if_exists(!updated, InlineElement { key, value });
-
-    assert!(updated);
+    found | self.insertion_queue.access(key, visit)
   }
 
   /// Two-phase batched position lookup and update on `pos_map` for `sorted_cids[..m]`,
   /// reading `new_pos[base..base + m]` and writing old leaf positions into `pos[base..base + m]`.
+  // Keep the position walk out of both layout branches so it can be shared.
+  #[inline(never)]
   #[allow(clippy::needless_bitwise_bool)]
   fn access_pos_batch(
     pos_map: &mut RecursivePositionMap,
@@ -643,90 +693,134 @@ where
     }
   }
 
-  /// Reads `out.len() <= MAP_BATCH_CAP` keys from `self.scratch.keys` across both hash tables
-  /// in one two-phase ORAM wave.
-  fn read_batch_chunk(&mut self, out: &mut [OOption<V>]) {
-    let m = out.len();
-    let total = 2 * m;
-    let Self { table_size, table, hash_builders, scratch, .. } = self;
-    assume!(unsafe: m > 0);
-    assume!(unsafe: m <= MAP_BATCH_CAP);
-    assume!(unsafe: scratch.keys.len() >= m);
-    assume!(unsafe: scratch.buckets.len() >= total);
-    assume!(unsafe: scratch.packed.len() >= m);
-    assume!(unsafe: scratch.sorted_cids.len() >= m);
-    assume!(unsafe: scratch.sorted_keys.len() >= total);
-    assume!(unsafe: scratch.ord.len() >= total);
-    assume!(unsafe: scratch.pos.len() >= total);
-    assume!(unsafe: scratch.new_pos.len() >= total);
-    assume!(unsafe: scratch.sorted_oram_keys.len() >= total);
-    assume!(unsafe: scratch.keep.len() >= total);
-    assume!(unsafe: scratch.hits.len() >= m);
-    // `Bucket<K, V>` (`#[repr(C)]`: `[bool; 4]` + `align(8)` `[InlineElement<K, V>; 4]`) is >= 40 B (`OramData::Single`).
-    assume!(unsafe: core::mem::size_of::<Bucket<K, V>>() > 32);
-
-    let leaf_max = match &table.data {
-      OramData::Single(oram) => oram.max_n,
-      OramData::Chunk64(_) => unreachable!("Bucket<K, V> always exceeds 32 bytes"),
-    };
-
-    seq!(W in 0..2 {{
-      #[allow(clippy::erasing_op, clippy::identity_op)] // False positives due to the seq! macro.
-      let base = W * m;
-      for (j, &key) in scratch.keys[..m].iter().enumerate() {
-        let h = Self::hash_bucket(&hash_builders[W], *table_size, &key);
-        scratch.packed[j] = ((h as u64) << 32) | (j as u64);
-        scratch.sorted_keys[base + j] = key;
-        scratch.new_pos[base + j] = sample_pos(&mut table.rng, leaf_max);
-      }
-      bitonic_payload_sort(&mut scratch.packed[..m], &mut scratch.sorted_keys[base..base + m]);
-      for j in 0..m {
-        let p = scratch.packed[j];
-        let cid = (p >> 32) as usize;
-        scratch.sorted_cids[j] = cid;
-        scratch.ord[base + j] = p as u32;
-        #[allow(clippy::identity_op)]
-        {
-          scratch.sorted_oram_keys[base + j] = ((cid << 1) | W) as DefaultKey;
-        }
-      }
-      Self::access_pos_batch(&mut table.pos_map[W], scratch, base, m);
-    }});
-
-    let buckets = &mut scratch.buckets[..total];
-    let sorted_keys = &scratch.sorted_keys[..total];
-    let ord = &mut scratch.ord[..total];
-    let pos = &mut scratch.pos[..total];
-    let new_pos = &scratch.new_pos[..total];
-    let sorted_oram_keys = &scratch.sorted_oram_keys[..total];
-    let keep = &mut scratch.keep[..total];
-    let hits = &mut scratch.hits[..m];
+  /// Remove both tables' buckets in one wave. Each half is sorted by (bucket, input index).
+  fn begin_chunk(&mut self, keys: &[K]) {
+    let m = keys.len();
+    let Self { table, hash_builders, scratch, .. } = self;
+    scratch.ensure(m, table.pos_map[0].h > 0 || table.pos_map[1].h > 0);
+    let n = table.len();
     let OramData::Single(oram) = &mut table.data else {
       unreachable!("Bucket<K, V> always exceeds 32 bytes")
     };
-    oram.batch_read_and_remove(&mut table.rng, pos, sorted_oram_keys, buckets, keep);
-
-    for (j, slot) in out.iter_mut().enumerate() {
-      slot.value = V::default();
-      slot.is_some = buckets[j].read_if_exists(sorted_keys[j], &mut slot.value);
+    for (way, builder) in hash_builders.iter().enumerate() {
+      let base = way * m;
+      let sorted = &mut scratch.sorted_keys[base..base + m];
+      sorted.copy_from_slice(keys);
+      let packed = &mut scratch.packed[..m];
+      for (i, key) in keys.iter().enumerate() {
+        let bucket = Self::hash_bucket(builder, n, key);
+        packed[i] = ((bucket as u64) << 32) | i as u64;
+        scratch.new_pos[base + i] = sample_pos(&mut table.rng, oram.max_n);
+      }
+      bitonic_payload_sort(packed, sorted);
+      for (i, &p) in packed.iter().enumerate() {
+        let cid = (p >> 32) as usize;
+        scratch.sorted_cids[i] = cid;
+        // (input index << 32) | fresh leaf; `refresh_batch` fills the low half.
+        scratch.ord[base + i] = (p as u32 as u64) << 32;
+        scratch.sorted_oram_keys[base + i] = ((cid << 1) | way) as DefaultKey;
+      }
+      Self::access_pos_batch(&mut table.pos_map[way], scratch, base, m);
     }
-    bitonic_payload_sort(&mut ord[..m], out);
+    oram.batch_read_and_remove(
+      &mut table.rng,
+      &mut scratch.pos[..2 * m],
+      &scratch.sorted_oram_keys[..2 * m],
+      &mut scratch.buckets[..2 * m],
+      &mut scratch.keep[..2 * m],
+    );
+  }
 
-    for (j, slot) in hits.iter_mut().enumerate() {
-      slot.value = V::default();
-      slot.is_some = buckets[m + j].read_if_exists(sorted_keys[m + j], &mut slot.value);
+  // Pair the queue scan with the first table so every query scans it exactly once.
+  fn access_probe(&mut self, j: usize, m: usize, mut visit: impl FnMut(&mut V, bool)) -> bool {
+    let key = self.scratch.sorted_keys[j];
+    let mut found = self.scratch.buckets[j].access(key, &mut visit);
+    if j < m {
+      found |= self.insertion_queue.access(key, visit);
     }
-    bitonic_payload_sort(&mut ord[m..total], hits);
-    for (slot, hit) in out.iter_mut().zip(hits.iter()) {
-      slot.value.cmov(&hit.value, hit.is_some);
-      slot.is_some |= hit.is_some;
-    }
+    found
+  }
 
-    oram.batch_write_back(new_pos, sorted_oram_keys, buckets, keep);
+  fn finish_chunk(&mut self, m: usize) {
+    let OramData::Single(oram) = &mut self.table.data else { unreachable!() };
+    let s = &mut self.scratch;
+    oram.batch_write_back(
+      &s.new_pos[..2 * m],
+      &s.sorted_oram_keys[..2 * m],
+      &s.buckets[..2 * m],
+      &s.keep[..2 * m],
+    );
+    // Undo both permutations and select the hit together with its fresh leaf.
+    let (a, b) = s.hits[..2 * m].split_at_mut(m);
+    let (ord_a, ord_b) = s.ord[..2 * m].split_at_mut(m);
+    bitonic_payload_sort(ord_a, a);
+    bitonic_payload_sort(ord_b, b);
+    for i in 0..m {
+      a[i].cmov(&b[i], b[i].is_some);
+      ord_a[i].cmov(&ord_b[i], b[i].is_some);
+    }
+  }
+
+  fn lookup_batch(&mut self, keys: &[K]) -> &[OOption<V>] {
+    let m = keys.len();
+    self.begin_chunk(keys);
+    for j in 0..2 * m {
+      let mut value = V::default();
+      let found = self.access_probe(j, m, |slot, hit| value.cmov(slot, hit));
+      self.scratch.hits[j] = OOption::new(value, found);
+    }
+    self.finish_chunk(m);
+    &self.scratch.hits[..m]
   }
 
   // UNDONE(git-33): add efficient upsert function (inserts if not present, updates if present)
   // UNDONE(git-33): add delete function
+}
+
+impl<K: OHash + Default + std::fmt::Debug> UnsortedMapInner<K, PositionType> {
+  /// Returns (found, old leaf, new leaf). On a miss the old leaf is the random new leaf.
+  fn refresh(&mut self, key: K, leaves: usize) -> (bool, PositionType, PositionType) {
+    let leaf = sample_pos(&mut self.table.rng, leaves);
+    let mut old = leaf;
+    let found = self.access(key, |slot, hit| {
+      old.cmov(slot, hit);
+      slot.cmov(&leaf, hit);
+    });
+    (found, old, leaf)
+  }
+
+  /// Return (found, old leaf, new leaf) in reverse input order.
+  fn refresh_batch(
+    &mut self,
+    keys: &[K],
+    leaves: usize,
+  ) -> impl Iterator<Item = (bool, PositionType, PositionType)> + use<'_, K> {
+    let m = keys.len();
+    self.begin_chunk(keys);
+    // Only the first copy of each bucket is written back. Carry changes
+    // backwards so it includes every lookup in the group.
+    for j in (0..2 * m).rev() {
+      let s = &mut self.scratch;
+      if j + 1 < 2 * m {
+        let same = s.sorted_oram_keys[j] == s.sorted_oram_keys[j + 1];
+        let next = s.buckets[j + 1];
+        s.buckets[j].cmov(&next, same);
+      }
+      let leaf = sample_pos(&mut self.table.rng, leaves);
+      let mut old = leaf;
+      let found = self.access_probe(j, m, |slot, hit| {
+        old.cmov(slot, hit);
+        slot.cmov(&leaf, hit);
+      });
+      self.scratch.hits[j] = OOption::new(old, found);
+      self.scratch.ord[j] |= u64::from(leaf);
+    }
+    self.finish_chunk(m);
+    (0..m).rev().map(|i| {
+      let hit = self.scratch.hits[i];
+      (hit.is_some, hit.value, self.scratch.ord[i] as PositionType)
+    })
+  }
 }
 
 // UNDONE(git-35): Add benchmarks for the map.
@@ -829,7 +923,8 @@ mod tests {
   fn test_full_map_power_of_two_buckets() {
     const CAP: usize = 920;
     let mut map: UnsortedMap<u32, u32> = UnsortedMap::new(CAP);
-    assert_eq!(map.table_size, 2048);
+    let Layout::Inline(table) = &map.layout else { panic!() };
+    assert_eq!(table.table.len(), 2048);
     for i in 0..CAP as u32 {
       map.insert(i, i * 5 + 1);
     }
@@ -869,6 +964,118 @@ mod tests {
       assert!(map.get(i, &mut out));
       assert_eq!(out, updated);
     }
+  }
+
+  #[repr(transparent)]
+  #[derive(Debug, Default, Clone, Copy, PartialEq, Hash, Zeroable, Pod)]
+  struct Wide([u64; 15]);
+  rostl_primitives::impl_cmov_for_pod!(Wide);
+
+  #[repr(transparent)]
+  #[derive(Debug, Default, Clone, Copy, PartialEq, Hash, Zeroable, Pod)]
+  struct Val24([u32; 6]);
+  rostl_primitives::impl_cmov_for_pod!(Val24);
+
+  #[repr(transparent)]
+  #[derive(Debug, Default, Clone, Copy, PartialEq, Hash, Zeroable, Pod)]
+  struct Val28([u32; 7]);
+  rostl_primitives::impl_cmov_for_pod!(Val28);
+
+  #[test]
+  fn test_record_size_selection() {
+    assert_eq!(INDIRECT_MIN_ENTRY_BYTES, size_of::<u64>() + size_of::<Val28>());
+    // Same key type, on either side of the combined key + value threshold.
+    const {
+      assert!(!UnsortedMap::<u64, Val24>::INDIRECT);
+      assert!(UnsortedMap::<u64, Val28>::INDIRECT);
+      // Moving an eight-byte value out of a wide-key record would save nothing.
+      assert!(!UnsortedMap::<Wide, u64>::INDIRECT);
+    }
+    assert!(matches!(UnsortedMap::<u64, Val28>::new(1).layout, Layout::Indirect { .. }));
+  }
+
+  #[test]
+  fn test_indirect_map() {
+    let n = if cfg!(debug_assertions) { 257 } else { 17_281 };
+    let mut map = UnsortedMap::<u64, Wide>::new(n);
+    let mut ret = Wide([42; 15]);
+    assert!(!map.get(0, &mut ret));
+    for i in 0..n as u64 {
+      map.insert_cond(i, Wide::default(), false);
+      map.insert(i, Wide([i; 15]));
+    }
+    map.insert_cond(0, Wide::default(), false);
+    assert_eq!(map.size, n);
+    assert!(!map.get(u64::MAX, &mut ret));
+    assert_eq!(ret, Wide([42; 15]));
+    let Layout::Indirect { values, .. } = &map.layout else { panic!() };
+    assert_eq!(values.max_n, n.div_ceil(2));
+    // Misses and dummy inserts access the payload just like real operations.
+    assert_eq!(values.evict_counter as usize, 2 * (2 * n + 3) % values.max_n);
+    let mut out = vec![OOption::default(); 2 * n];
+    map.get_batch_into(&mut out, |i| (i / 2) as u64);
+    let Layout::Indirect { values, .. } = &map.layout else { panic!() };
+    assert_eq!(values.evict_counter as usize, 2 * (4 * n + 3) % values.max_n);
+    for i in 0..n {
+      let key = i as u64;
+      assert_eq!(out[2 * i].unwrap(), Wide([key; 15]));
+      assert_eq!(out[2 * i + 1], out[2 * i]);
+      map.write(key, Wide([!key; 15]));
+      assert!(map.get(key, &mut ret));
+      assert_eq!(ret, Wide([!key; 15]));
+    }
+  }
+
+  #[test]
+  fn test_indirect_collisions() {
+    // Force one bucket per table. Exercise both an active displacement chain
+    // and parked entries, with colliding and repeated keys across batch waves.
+    // Wide deliberately does not implement Ord.
+    let mut map = UnsortedMap::<Wide, Wide>::new(101);
+    let Layout::Indirect { index, .. } = &mut map.layout else { panic!() };
+    index.table = MultiWayArray::new_with_max_elements(1, 2);
+    for i in 0..9 {
+      map.insert(Wide([i; 15]), Wide([i; 15]));
+    }
+    for n in [9, 10] {
+      if n == 10 {
+        map.insert(Wide([9; 15]), Wide([9; 15]));
+        for _ in 0..4 {
+          map.deamortize_insertion_queue();
+        }
+      }
+      let Layout::Indirect { index, .. } = &map.layout else { panic!() };
+      let queue = &index.insertion_queue;
+      assert_eq!(queue.size, n as usize - 8);
+      assert_eq!(queue.timestamps.contains(&PARKED), n == 10);
+      for key in 0..n {
+        map.write(Wide([key; 15]), Wide([key + n; 15]));
+      }
+      let query = |i: usize| (i * 7 % 11) as u64;
+      let mut out = vec![OOption::new(Wide([42; 15]), true); 2 * MAP_BATCH_CAP + 1];
+      map.get_batch_into(&mut out, |i| Wide([query(i); 15]));
+      for (i, slot) in out.iter().enumerate() {
+        let key = query(i);
+        assert_eq!(slot.is_some(), key < n);
+        if key < n {
+          assert_eq!(slot.unwrap(), Wide([key + n; 15]));
+        }
+      }
+      for key in 0..n {
+        let mut v = Wide::default();
+        assert!(map.get(Wide([key; 15]), &mut v));
+        assert_eq!(v, Wide([key + n; 15]));
+      }
+    }
+  }
+
+  #[test]
+  #[should_panic(expected = "map capacity exceeded")]
+  fn test_indirect_capacity() {
+    let mut map = UnsortedMap::<u64, Wide>::new(1);
+    map.insert(u64::MAX, Wide::default());
+    map.insert_cond(0, Wide::default(), false);
+    map.insert(0, Wide::default());
   }
 
   #[test]
@@ -957,22 +1164,17 @@ mod tests {
   fn test_swap_and_park() {
     // One bucket per table: keys 0..4 fill table 0 and keys 4..8 fill table 1. Keys 8 and 9 then
     // swap out the keys of table 0 until every key there is tried, and the last two are parked.
-    let mut map: UnsortedMap<u32, u32> = UnsortedMap {
-      size: 0,
-      _capacity: 10,
-      table_size: 1,
-      table: MultiWayArray::new_with_max_elements(1, 2),
-      hash_builders: [RandomState::new(), RandomState::new()],
-      insertion_queue: InsertionQueue::new(),
-      scratch: Scratch::default(),
-    };
+    let mut map = UnsortedMap::<u32, u32>::new(10);
+    let Layout::Inline(table) = &mut map.layout else { panic!() };
+    table.table = MultiWayArray::new_with_max_elements(1, 2);
     for key in 0..10 {
       map.insert(key, key + 100);
     }
     for _ in 0..4 {
       map.insert_cond(0, 0, false);
     }
-    assert_eq!(map.insertion_queue.size, 2);
+    let Layout::Inline(table) = &map.layout else { panic!() };
+    assert_eq!(table.insertion_queue.size, 2);
     map.write(2, 7);
     for key in 0..10 {
       let mut value = 0;
@@ -991,9 +1193,9 @@ mod tests {
     queue.maybe_push(true, element(3), true, false);
     assert_eq!(queue.size, 3);
     let mut value = 0;
-    assert!(queue.read_if_exists(2, &mut value));
+    assert!(queue.access(2, |v, hit| value.cmov(v, hit)));
     assert_eq!(value, 102);
-    assert!(!queue.read_if_exists(9, &mut value));
+    assert!(!queue.access(9, |v, hit| value.cmov(v, hit)));
 
     let mut out = InlineElement::default();
     assert_eq!(queue.pop(&mut out), (true, false));

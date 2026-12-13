@@ -594,6 +594,22 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
     found
   }
 
+  /// Inserts a block without searching for `key` first.
+  /// If `new_pos == DUMMY_POS`, nothing is inserted (the access still happens).
+  /// # Arguments
+  /// * `pos` - A uniformly random position, used for the eviction path.
+  /// * `new_pos` - The position of the new block, or `DUMMY_POS`.
+  /// # Requirements
+  /// * `key` is not in the ORAM, unless `new_pos == DUMMY_POS`.
+  pub fn insert(&mut self, pos: PositionType, new_pos: PositionType, key: K, val: V) {
+    debug_assert!((pos as usize) < (self.max_n << 1));
+    debug_assert!((new_pos as usize) < (self.max_n << 1) || new_pos == DUMMY_POS);
+    assume!(unsafe: self.stash.len() == S);
+    let pos = self.wrap_pos(pos);
+    let masked_new_pos = self.wrap_pos_or_dummy(new_pos);
+    self.finish_access(pos, &Block { pos: masked_new_pos, key, value: val });
+  }
+
   /// Updates a value in the ORAM using `update_func`, which returns `(keep, output)`.
   /// If `keep` is false, the block is dropped (`DUMMY_POS`) instead of being reinserted.
   ///
@@ -737,6 +753,17 @@ mod tests {
 
   use super::*;
   use rand::{rng, Rng};
+
+  #[test]
+  fn test_insert_without_search() {
+    let mut oram = CircuitORAM::<u64>::new(16);
+    oram.insert(0, 3, 7, 70);
+    // A dummy insert of a present key must leave it untouched.
+    oram.insert(3, DUMMY_POS, 7, 0);
+    let mut v = 0;
+    assert!(oram.read(3, 5, 7, &mut v));
+    assert_eq!(v, 70);
+  }
 
   fn assert_empty_stash(oram: &CircuitORAM<u64>) {
     for elem in &oram.stash[..S] {
