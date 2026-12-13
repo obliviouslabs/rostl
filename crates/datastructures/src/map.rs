@@ -30,30 +30,46 @@ const DEAMORTIZED_INSERTIONS: usize = 2;
 // Number of elements in each map bucket.
 const BUCKET_SIZE: usize = 4;
 const_assert!(BUCKET_SIZE.is_power_of_two());
-// Total cuckoo hash load factor (0.53 = 271/512) across the two tables of `BUCKET_SIZE` slots.
-const LOAD_FACTOR_NUM: usize = 271;
-const LOAD_FACTOR_DEN: usize = 512;
-// Minimum number of buckets per table.
-const MIN_TABLE_SIZE: usize = 1 << 16;
-// ORAM pool size per table bucket (`POOL_SIZE_NUM / POOL_SIZE_DEN`), for tables of at most 2^16,
-// at most 2^20, and more buckets.
-const POOL_SIZE_NUM: [usize; 3] = [6901, 6732, 6586];
-const POOL_SIZE_DEN: usize = 4096;
 
-/// Returns the number of buckets per table and the ORAM pool size for `capacity` keys.
-/// Proved in `proofs/OmapBound/Proofs/PoolB64.lean` (`PoolB64_rust16`).
-fn sizes(capacity: usize) -> (usize, usize) {
-  assert!(capacity <= LOAD_FACTOR_NUM << 24); // The proof covers tables of up to 2^30 buckets.
-  let table_size =
-    (capacity * LOAD_FACTOR_DEN).div_ceil(LOAD_FACTOR_NUM * 2 * BUCKET_SIZE).max(MIN_TABLE_SIZE);
-  let pool_per_bucket = if table_size <= 1 << 16 {
-    POOL_SIZE_NUM[0]
-  } else if table_size <= 1 << 20 {
-    POOL_SIZE_NUM[1]
-  } else {
-    POOL_SIZE_NUM[2]
-  };
-  (table_size, (pool_per_bucket * table_size).div_ceil(POOL_SIZE_DEN))
+// (minimum buckets per table, keys per 64 buckets, pool blocks per 4096 buckets).
+// Each row covers lo..=2*lo. The load and pool bounds are a certified pair;
+// do not mix rows. See proofs/OmapBound/Spec/Cohort.lean.
+const SIZE_ROWS: [(u64, u64, u64); 19] = [
+  (2048, 233, 7043),
+  (4096, 270, 7232),
+  (8192, 297, 7369),
+  (16384, 314, 7435),
+  (32768, 324, 7459),
+  (65536, 329, 7454),
+  (131072, 331, 7436),
+  (262144, 331, 7408),
+  (524288, 329, 7366),
+  (1048576, 327, 7330),
+  (2097152, 324, 7285),
+  (4194304, 320, 7231),
+  (8388608, 317, 7189),
+  (16777216, 312, 7122),
+  (33554432, 309, 7080),
+  (67108864, 304, 7012),
+  (134217728, 300, 6955),
+  (268435456, 296, 6897),
+  (536870912, 292, 6838),
+];
+
+/// Returns the number of buckets per table and the shared data ORAM block budget.
+/// @Proof: `OmapBound.Cohort.sized`
+pub(super) fn sizes(capacity: usize) -> (usize, usize) {
+  let capacity = capacity as u64;
+  let mut previous_pool = 0;
+  for (lo, load, pool) in SIZE_ROWS {
+    if capacity <= load * (lo / 32) {
+      let m = (64 * capacity).div_ceil(load).max(lo);
+      let blocks = (pool * m).max(previous_pool * lo).div_ceil(4096);
+      return (m as usize, blocks as usize);
+    }
+    previous_pool = pool;
+  }
+  panic!("map capacity exceeds the certified sizing range");
 }
 
 use std::hash::Hash;
@@ -345,9 +361,9 @@ where
 {
   /// Number of elements in the map
   size: usize,
-  /// Maximum number of elements for perfect load `(max_size / load_factor)`
+  /// Requested key capacity. The caller must not exceed this limit.
   _capacity: usize,
-  /// Maximum number of entries in each table `(buckets / load_factor)`
+  /// Number of four-slot buckets in each logical table.
   table_size: usize,
   /// The two tables
   table: MultiWayArray<Bucket<K, V>, 2>,
@@ -813,7 +829,7 @@ mod tests {
   fn test_full_map_power_of_two_buckets() {
     const CAP: usize = 920;
     let mut map: UnsortedMap<u32, u32> = UnsortedMap::new(CAP);
-    assert_eq!(map.table_size, MIN_TABLE_SIZE);
+    assert_eq!(map.table_size, 2048);
     for i in 0..CAP as u32 {
       map.insert(i, i * 5 + 1);
     }
@@ -857,12 +873,13 @@ mod tests {
 
   #[test]
   fn test_unsorted_map_get_batch() {
-    for &(cap, fill) in &[(600usize, 600usize), (4096usize, 300usize)] {
+    // 17,280/17,281 and 336,896/336,897 straddle position-map depth changes.
+    for &(cap, fill) in &[(600, 600), (4096, 300), (17280, 600), (17281, 600), (336897, 600)] {
       let mut map: UnsortedMap<u32, u32> = UnsortedMap::new(cap);
       for i in 0..fill as u32 {
         map.insert(i, i * 13 + 5);
       }
-      for &b in &[600usize, 128usize, 600usize] {
+      for &b in &[0usize, 1, 255, 256, 257, 600, 128, 600] {
         let q: Vec<u32> = (0..b)
           .map(|i| match i % 5 {
             0 => (fill + i) as u32,
@@ -886,12 +903,54 @@ mod tests {
 
   #[test]
   fn test_sizes() {
-    // Values of `designB64_rust16` in proofs/spec_tests/ExamplesPoolB64.lean.
-    assert_eq!(sizes(1), (65536, 110416));
-    assert_eq!(sizes(277504), (65536, 110416));
-    assert_eq!(sizes(277505), (65537, 107714));
-    assert_eq!(sizes(4440065), ((1 << 20) + 1, 1686018));
-    assert_eq!(sizes(271 << 24), (1 << 30, 1726480384));
+    // Same vectors as proofs/spec_tests/ExamplesCohort.lean.
+    assert_eq!(sizes(1), (2048, 3522));
+    assert_eq!(sizes(7456), (2048, 3522));
+    assert_eq!(sizes(7457), (2049, 3524));
+    assert_eq!(sizes(14912), (4096, 7043));
+    assert_eq!(sizes(14913), (4096, 7232));
+    assert_eq!(sizes(17281), (4097, 7234));
+    assert_eq!(sizes(277504), (54816, 99823));
+    assert_eq!(sizes(331777), (65536, 119344));
+    assert_eq!(sizes(336897), (65537, 119344));
+    assert_eq!(sizes(1_000_000), (193354, 351021));
+    assert_eq!(sizes(1 << 24), (3314018, 5894195));
+    #[cfg(target_pointer_width = "64")]
+    {
+      assert_eq!(sizes(1 << 32), (941362696, 1571542509));
+      assert_eq!(sizes(271 << 24), (996520666, 1663625077));
+      assert_eq!(sizes(292 << 24), (1 << 30, 1792540672));
+    }
+  }
+
+  #[test]
+  fn test_size_row_boundaries() {
+    let mut previous = (0, 0);
+    for (lo, load, pool) in SIZE_ROWS {
+      let end = load * (lo / 32);
+      let Ok(n) = usize::try_from(end) else { break };
+      let last = sizes(n);
+      assert_eq!(last, ((2 * lo) as usize, (pool * 2 * lo).div_ceil(4096) as usize));
+      let next = sizes(previous.0 + 1);
+      assert!(next.0 >= lo as usize && next.1 >= previous.1);
+      assert!(64 * (previous.0 + 1) as u64 <= load * next.0 as u64);
+      assert!(pool * next.0 as u64 <= 4096 * next.1 as u64);
+      previous = (n, last.1);
+    }
+  }
+
+  #[test]
+  #[cfg(target_pointer_width = "64")]
+  #[should_panic(expected = "exceeds the certified sizing range")]
+  fn test_capacity_above_maximum() {
+    sizes((292 << 24) + 1);
+  }
+
+  #[test]
+  #[cfg(target_pointer_width = "64")]
+  #[should_panic(expected = "exceeds the certified sizing range")]
+  fn test_capacity_cannot_wrap() {
+    sizes(usize::MAX);
   }
 
   #[test]
@@ -949,16 +1008,18 @@ mod tests {
 
   #[test]
   #[cfg_attr(debug_assertions, ignore = "slow in debug builds")]
-  fn test_full_capacity_smallest_table() {
-    let cap = LOAD_FACTOR_NUM << 10;
-    let mut map: UnsortedMap<u32, u32> = UnsortedMap::new(cap);
-    assert_eq!(map.table_size, MIN_TABLE_SIZE);
-    for i in 0..cap as u32 {
-      map.insert(i, i);
+  fn test_full_capacity_roundtrip() {
+    // Last capacity at the minimum, first recursive table, old minimum's capacity,
+    // and first table with two recursive levels. Check every value, not just a sample.
+    for cap in [7456, 17281, 277504, 336897] {
+      let mut map: UnsortedMap<u32, u32> = UnsortedMap::new(cap);
+      for i in 0..cap as u32 {
+        map.insert(i, i);
+      }
+      let mut out = vec![OOption::default(); cap];
+      map.get_batch_into(&mut out, |i| i as u32);
+      assert!(out.iter().enumerate().all(|(i, slot)| slot.is_some && slot.value == i as u32));
     }
-    let mut out = vec![OOption::default(); cap];
-    map.get_batch_into(&mut out, |i| i as u32);
-    assert!(out.iter().enumerate().all(|(i, slot)| slot.is_some && slot.value == i as u32));
   }
 
   // UNDONE(git-34): Add further tests for the map.

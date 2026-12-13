@@ -83,6 +83,11 @@ struct Scratch<K, V: Cmov + Pod> {
   prefix_sum_2: Vec<usize>,
 }
 
+// @Proof: `OmapBound.Cohort.workerCapacity` for P = 15
+const fn worker_capacity(mean: usize) -> usize {
+  mean + 51 + (100 * mean as u128).isqrt() as usize
+}
+
 /// Computes a safe per-partition batch size `b` for `n` queries.
 const fn compute_safe_batch_size(n: usize) -> usize {
   if n == 0 {
@@ -160,13 +165,17 @@ where
   V: Cmov + Pod + Default + std::fmt::Debug + Send,
 {
   /// Creates a new `ShardedMap` with total capacity at least `capacity` (rounded up to `P`).
+  /// # Panics
+  /// If the rounded capacity does not fit or a worker including its load allowance would exceed the supported map size.
   pub fn new(capacity: usize) -> Self {
-    let partition_capacity = capacity.div_ceil(P).max(1);
+    let mean = capacity.div_ceil(P).max(1);
+    let per_worker = worker_capacity(mean);
+    crate::map::sizes(per_worker);
     Self {
       size: 0,
-      capacity: partition_capacity * P,
+      capacity: mean.checked_mul(P).expect("rounded map capacity overflow"),
       random_state: RandomState::new(),
-      pool: WorkerPool::new(move |_| UnsortedMap::new(partition_capacity)),
+      pool: WorkerPool::new(move |_| UnsortedMap::new(per_worker)),
       scratch: Scratch::default(),
     }
   }
@@ -456,6 +465,22 @@ mod tests {
     let mut map: ShardedMap<u64, u64> = ShardedMap::new(16);
     map.insert_batch(&keys, &values);
     assert_eq!(map.size, N);
+  }
+
+  #[test]
+  #[should_panic(expected = "map capacity exceeds the certified sizing range")]
+  fn oversized_worker_rejected_before_startup() {
+    let _ = ShardedMap::<u64, u64>::new(usize::MAX);
+  }
+
+  #[test]
+  fn worker_load_allowance() {
+    assert_eq!(worker_capacity(1), 62);
+    assert_eq!(worker_capacity(10_000), 11_051);
+    assert_eq!(worker_capacity(66_667), 69_299);
+    // Padding does not increase the number of keys the public map accepts.
+    let map = ShardedMap::<u64, u64>::new(P * 10_000);
+    assert_eq!(map.capacity, P * 10_000);
   }
 
   #[test]
