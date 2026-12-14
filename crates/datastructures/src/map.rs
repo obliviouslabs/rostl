@@ -4,7 +4,7 @@ use ahash::RandomState;
 use assume::assume;
 use bytemuck::{Pod, Zeroable};
 use rostl_oram::{
-  circuit_oram::CircuitORAM,
+  circuit_oram::{Block, CircuitORAM},
   linear_oram::{oblivious_read_index, oblivious_write_index},
   prelude::{sample_pos, DefaultKey, PositionType, DUMMY_POS},
   recursive_oram::{InternalNode, RecursivePositionMap, LEVELN_BITS, MASKN},
@@ -24,8 +24,8 @@ use crate::array::{MultiWayArray, OramData};
 // Maximum map lookups per two-phase ORAM batch wave (tuned by sweep 64..4096).
 const MAP_BATCH_CAP: usize = 256;
 
-// Minimum key + value size for the indirect layout
-const INDIRECT_MIN_ENTRY_BYTES: usize = 36;
+// Minimum bytes saved per 4-slot cuckoo bucket for the indirect layout.
+const INDIRECT_MIN_BUCKET_SAVINGS: usize = 160;
 
 // Size of the insertion queue for deamortized insertions that failed.
 const INSERTION_QUEUE_MAX_SIZE: usize = 64;
@@ -362,8 +362,12 @@ where
   K: OHash + Default + std::fmt::Debug,
   V: Cmov + Pod + Default + std::fmt::Debug,
 {
-  const INDIRECT: bool = size_of::<K>() + size_of::<V>() >= INDIRECT_MIN_ENTRY_BYTES
-    && size_of::<InlineElement<K, V>>() > size_of::<InlineElement<K, PositionType>>();
+  const INDIRECT: bool = {
+    let bucket_saved =
+      size_of::<Bucket<K, V>>().saturating_sub(size_of::<Bucket<K, PositionType>>());
+    let value_block = size_of::<Block<V, K>>();
+    bucket_saved >= INDIRECT_MIN_BUCKET_SAVINGS && 2 * bucket_saved >= 3 * value_block + 128
+  };
 
   /// Creates a new `UnsortedMap` with the given capacity `capacity`.
   /// # Panics
@@ -945,11 +949,6 @@ mod tests {
 
   #[test]
   fn test_large_value_evictions() {
-    #[repr(C)]
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Zeroable, Pod)]
-    struct Val56([u64; 7]);
-    rostl_primitives::impl_cmov_for_pod!(Val56);
-
     const CAP: usize = 256;
     let mut map: UnsortedMap<u64, Val56> = UnsortedMap::new(CAP);
     for i in 0..CAP as u64 {
@@ -973,25 +972,39 @@ mod tests {
 
   #[repr(transparent)]
   #[derive(Debug, Default, Clone, Copy, PartialEq, Hash, Zeroable, Pod)]
-  struct Val24([u32; 6]);
-  rostl_primitives::impl_cmov_for_pod!(Val24);
+  struct Bytes32([u8; 32]);
+  rostl_primitives::impl_cmov_for_pod!(Bytes32);
 
   #[repr(transparent)]
   #[derive(Debug, Default, Clone, Copy, PartialEq, Hash, Zeroable, Pod)]
-  struct Val28([u32; 7]);
-  rostl_primitives::impl_cmov_for_pod!(Val28);
+  struct Val40([u64; 5]);
+  rostl_primitives::impl_cmov_for_pod!(Val40);
+
+  #[repr(transparent)]
+  #[derive(Debug, Default, Clone, Copy, PartialEq, Hash, Zeroable, Pod)]
+  struct Val48([u64; 6]);
+  rostl_primitives::impl_cmov_for_pod!(Val48);
+
+  #[repr(transparent)]
+  #[derive(Debug, Default, Clone, Copy, PartialEq, Hash, Zeroable, Pod)]
+  struct Val56([u64; 7]);
+  rostl_primitives::impl_cmov_for_pod!(Val56);
 
   #[test]
   fn test_record_size_selection() {
-    assert_eq!(INDIRECT_MIN_ENTRY_BYTES, size_of::<u64>() + size_of::<Val28>());
-    // Same key type, on either side of the combined key + value threshold.
     const {
-      assert!(!UnsortedMap::<u64, Val24>::INDIRECT);
-      assert!(UnsortedMap::<u64, Val28>::INDIRECT);
+      // Same key type, on either side of the bucket-savings threshold.
+      assert!(!UnsortedMap::<u64, Val40>::INDIRECT);
+      assert!(UnsortedMap::<u64, Val48>::INDIRECT);
+      assert!(UnsortedMap::<u64, Val56>::INDIRECT);
+      // Same 64 B total KV size as (u64, Val56), but duplicating a 32 B key into
+      // `Block<V, K>` while saving only 24 B per index slot regresses memory and batch reads.
+      assert!(!UnsortedMap::<Bytes32, Bytes32>::INDIRECT);
       // Moving an eight-byte value out of a wide-key record would save nothing.
       assert!(!UnsortedMap::<Wide, u64>::INDIRECT);
+      assert!(UnsortedMap::<Wide, Wide>::INDIRECT);
     }
-    assert!(matches!(UnsortedMap::<u64, Val28>::new(1).layout, Layout::Indirect { .. }));
+    assert!(matches!(UnsortedMap::<u64, Val56>::new(1).layout, Layout::Indirect { .. }));
   }
 
   #[test]
