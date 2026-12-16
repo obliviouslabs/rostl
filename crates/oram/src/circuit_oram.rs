@@ -95,9 +95,10 @@ impl_cmov_for_generic_pod!(Bucket<V, K>; where V: Cmov + Pod, K: Cmov + Pod);
 /// The Circuit ORAM structure
 ///
 /// # External Invariants
-/// * Inv1 - There is an empty slot in the first S slots of the stash.
+/// * Inv1 - There is an empty stash slot after each successful scalar access.
 /// * `h >= 2` and `h <= MAX_HEIGHT`, matching `tree.height`.
-/// * use "Circuit ORAM invariants"
+///
+/// Scalar stash failure is an observable panic, not a rollback. Discard the ORAM if caught.
 #[derive(Debug)]
 pub struct CircuitORAM<V: Cmov + Pod, K: Cmov + Pod = DefaultKey> {
   /// Number of leaves in the tree (stores up to `Z * max_n` blocks; `2 * max_n - 1` buckets).
@@ -159,6 +160,7 @@ pub fn remove_element<V: Cmov + Pod, K: Cmov + Pod + PartialEq>(
 
 /// Writes a block to an empty slot in an array.
 /// If there are no empty slots, nothing happens and returns false.
+#[must_use = "deal with overflow probability"]
 #[inline]
 pub fn write_block_to_empty_slot<V: Cmov + Pod, K: Cmov + Pod>(
   arr: &mut [Block<V, K>],
@@ -316,11 +318,22 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
 
   #[inline(always)]
   fn finish_access(&mut self, pos: PositionType, block: &Block<V, K>) {
-    write_block_to_empty_slot(&mut self.stash, block); // Succeeds due to Inv1.
+    assert!(
+      write_block_to_empty_slot(&mut self.stash, block),
+      "UNDONE(git-13): Circuit ORAM overflow"
+    );
     assume!(unsafe: (self.evict_counter as usize) < self.max_n);
     self.prefetch_evict_window(self.evict_counter as usize);
     self.evict_once_fast(pos);
     self.perform_deterministic_evictions();
+    // Using the last slot temporarily is legal. Check only after all three sweeps.
+    assert!(self.has_spare_slot(), "Circuit ORAM stash full after scalar access");
+  }
+
+  #[inline]
+  fn has_spare_slot(&self) -> bool {
+    // Unlike `any`, scan every slot regardless of the first vacancy.
+    self.stash.iter().fold(false, |empty, item| empty | item.is_empty())
   }
 
   #[inline]
@@ -472,8 +485,6 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
   }
 
   /// (Alg. 6 - Evict Deterministic in `CircuitORAM` paper).
-  /// # Postcondition
-  /// * restores Inv1.
   fn perform_deterministic_evictions(&mut self) {
     // Empirically we found out this strategy works if reading and fetching a path is cheap
     let max_n = self.max_n as PositionType;
@@ -487,17 +498,6 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
       self.evict_counter = next;
     }
     // UNDONE(git-12): Otherwise, if fetching a path is expensive, we should increase the stash size and do two evictions on the same path. (so read and write are only called once)
-
-    // debug_assert that the stash has at least one empty slot:
-    #[cfg(debug_assertions)]
-    {
-      let mut ok = false;
-      for elem in &self.stash {
-        ok |= elem.is_empty();
-      }
-      debug_assert!(ok);
-    }
-    // UNDONE(git-13): have a failure recovery path if it doesn't.
   }
 
   /// Reads a value from the ORAM.
@@ -724,8 +724,10 @@ impl<V: Cmov + Pod + Default + Clone + std::fmt::Debug, K: OramKey> CircuitORAM<
       let blk = Block { pos: target_pos, key: keys[i], value: vals[i] };
       while !write_block_to_empty_slot(&mut self.stash, &blk) {
         self.perform_deterministic_evictions();
+        debug_assert!(self.has_spare_slot());
       }
       self.perform_deterministic_evictions();
+      debug_assert!(self.has_spare_slot());
     }
   }
 
@@ -753,6 +755,40 @@ mod tests {
 
   use super::*;
   use rand::{rng, Rng};
+
+  fn one_slot_left() -> CircuitORAM<u64> {
+    let mut oram = CircuitORAM::new(2 * S);
+    // Fill one path (excluding the root) and all but one stash slot.
+    let path_slots = (oram.tree.path_len(0) - 1) * Z;
+    for key in 1..(path_slots + S) as u32 {
+      oram.insert(0, 0, key, 0);
+    }
+    assert_eq!(oram.stash.iter().filter(|b| b.is_empty()).count(), 1);
+    oram
+  }
+
+  #[test]
+  fn temporary_full_stash_can_drain() {
+    let mut oram = one_slot_left();
+    oram.insert(1, 1, 0, 42);
+    let mut value = 0;
+    assert!(oram.read(1, 1, 0, &mut value));
+    assert_eq!(value, 42);
+  }
+
+  #[test]
+  #[should_panic(expected = "stash full after scalar access")]
+  fn full_post_state_fails() {
+    one_slot_left().insert(0, 0, 0, 42);
+  }
+
+  #[test]
+  #[should_panic(expected = "UNDONE(git-13): Circuit ORAM overflow")]
+  fn failed_admission_does_not_silently_drop_a_block() {
+    let mut oram = one_slot_left();
+    assert!(write_block_to_empty_slot(&mut oram.stash, &Block { pos: 0, key: 0, value: 0 }));
+    oram.insert(1, 1, (2 * S) as u32, 42);
+  }
 
   #[test]
   fn test_insert_without_search() {

@@ -2,7 +2,7 @@
 use bytemuck::{Pod, Zeroable};
 use rand::{rng, Rng};
 use rostl_oram::{
-  circuit_oram::{write_block_to_empty_slot, Block, CircuitORAM, S},
+  circuit_oram::{write_block_to_empty_slot, Block, CircuitORAM},
   heap_tree::HeapTree,
   prelude::{DefaultKey, PositionType},
 };
@@ -69,7 +69,7 @@ where
   pub fn find_min(&self) -> Block<HeapElement<V>> {
     let mut min_node = *self.metadata.get_path_at_depth(0, 0);
 
-    for elem in &self.data.stash[0..S] {
+    for elem in &self.data.stash {
       #[allow(clippy::needless_bitwise_bool)]
       let should_mov = (!elem.is_empty()) & (elem.value.key < min_node.value.key);
       min_node.cmov(elem, should_mov);
@@ -138,6 +138,9 @@ where
   /// Inserts a new element `value` with priority `key` into the heap.
   /// # Returns
   /// * the position and timestamp of the inserted element.
+  /// # Panics
+  /// Panics observably if the stash has no free slot. Discard the heap on failure.
+  /// The heap's eviction schedule is not covered by the scalar Circuit ORAM bound.
   pub fn insert(&mut self, key: usize, value: V) -> (PositionType, DefaultKey) {
     let mut rng = rng();
     let new_pos = rng.random_range(0..self.data.max_n as PositionType);
@@ -145,9 +148,12 @@ where
     self.timestamp += 1;
     let heap_value = HeapElement::<V> { key, value };
 
-    write_block_to_empty_slot(
-      &mut self.data.stash[..S],
-      &Block::<HeapElement<V>> { pos: new_pos, key: oram_key, value: heap_value },
+    assert!(
+      write_block_to_empty_slot(
+        &mut self.data.stash,
+        &Block::<HeapElement<V>> { pos: new_pos, key: oram_key, value: heap_value },
+      ),
+      "oblivious heap stash admission failed"
     );
 
     for _ in 0..2 {
@@ -184,6 +190,17 @@ mod tests {
   use std::{cmp::Reverse, collections::BinaryHeap};
 
   use super::*;
+
+  #[test]
+  #[should_panic(expected = "oblivious heap stash admission failed")]
+  fn heap_rejects_failed_admission() {
+    let mut heap = Heap::<u64>::new(32);
+    for (i, slot) in heap.data.stash.iter_mut().enumerate() {
+      *slot = Block { pos: 0, key: i as DefaultKey, value: HeapElement { key: i, value: 0 } };
+    }
+    heap.timestamp = heap.data.stash.len() as DefaultKey;
+    heap.insert(42, 1);
+  }
 
   #[test]
   fn test_insert_and_find_min() {
